@@ -1,0 +1,641 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { ChartNoAxesCombined, Coins, GraduationCap, RefreshCw, Search, ShieldCheck } from 'lucide-react'
+import {
+  market,
+  marketBalanceKey,
+  quote,
+  recent,
+  type Market,
+  type Side,
+  type Trade,
+  type Quote,
+} from './markets'
+import { address, eq, message, percentage, progress, short, tokenAmount, units } from './core'
+import { explorer, weth } from './catalog'
+import { Ext, Rows, WalletButton } from './Dialogs'
+import { TokenImage } from './TokenImage'
+import type { Desk } from './useDesk'
+
+function Ticket({
+  d,
+  m,
+  change,
+  update,
+}: {
+  d: Desk
+  m: Market
+  change: () => void
+  update: (m: Market) => void
+}) {
+  const [side, sideTo] = useState<Side>('buy')
+  const [amount, input] = useState(''),
+    [slip, setSlip] = useState(100)
+  const [selectedPercentage, setSelectedPercentage] = useState<number>()
+  const [error, warn] = useState(''),
+    [busy, loading] = useState(false)
+  const [result, show] = useState<{ out: Quote; t: Trade; block: bigint }>()
+  const sell = side === 'sell'
+  const marketBalance = d.wallet
+    ? d.marketBalances[marketBalanceKey(d.wallet.chain, d.wallet.account, m.state.baseToken)]
+    : undefined
+  const spendableBalance = sell ? marketBalance?.value : d.balances?.weth
+  const spendableDecimals = sell ? m.decimals : 18
+  useEffect(() => {
+    if (d.ready && d.wallet)
+      void d.refreshBalances({
+        token: m.state.baseToken,
+        inputAsset: sell ? m.state.baseToken : weth,
+        spender: m.curve,
+      })
+  }, [m.state.baseToken, m.curve, sell, d.wallet?.account, d.ready, d.refreshBalances])
+  useEffect(() => {
+    if (
+      d.settlement?.curve &&
+      eq(d.settlement.curve, m.curve) &&
+      ['swap', 'approve', 'reset'].includes(d.settlement.action)
+    ) {
+      show(undefined)
+      warn('')
+    }
+  }, [d.settlement?.hash, d.settlement?.action, d.settlement?.curve, m.curve])
+  useLayoutEffect(() => {
+    setSelectedPercentage(undefined)
+    input('')
+    clear()
+  }, [m.state.baseToken])
+  function clear() {
+    show(undefined)
+    warn('')
+  }
+  async function request() {
+    try {
+      clear()
+      loading(true)
+      const t = {
+        curve: m.curve,
+        amount: units(amount, sell ? m.decimals : 18),
+        side,
+        slippage: slip,
+        minBlock: m.snap.block,
+      }
+      const next = await market(m.curve, undefined, m.snap.block)
+      show({ out: await quote(next, t), t, block: next.snap.block })
+      update(next)
+    } catch (e) {
+      warn(message(e))
+    } finally {
+      loading(false)
+    }
+  }
+  const out = result?.out
+  return (
+    <div className="stack trade-ticket">
+      <div className="trade-header">
+        <ChartNoAxesCombined className="trade-header-icon" aria-hidden="true" />
+        <TokenImage
+          className="trade-token-image"
+          metadataURI={m.metadataURI}
+          alt={`${m.name} image`}
+        />
+        <div className="trade-header-copy">
+          <h2 className="trade-title">
+            Trade <span>{m.symbol}</span>
+          </h2>
+          <span className="trade-token-name" title={m.name}>
+            {m.name}
+          </span>
+        </div>
+        <button className="link trade-change" onClick={change}>
+          Change
+        </button>
+      </div>
+      {m.state.status !== 1 || !m.entry.enabled ? (
+        <div className="note">
+          {!m.entry.enabled
+            ? 'The Registry disabled this Config.'
+            : 'The curve is not active. Check its graduation status.'}
+        </div>
+      ) : (
+        <>
+          <div className="toggle" role="group" aria-label="Trade side">
+            {(['buy', 'sell'] as const).map((s) => (
+              <button
+                key={s}
+                aria-pressed={s === side}
+                disabled={busy}
+                onClick={() => {
+                  sideTo(s)
+                  clear()
+                  input('')
+                  setSelectedPercentage(undefined)
+                }}
+              >
+                {s === 'buy' ? 'Buy' : 'Sell'}
+              </button>
+            ))}
+          </div>
+          <label>
+            You pay in {sell ? m.symbol : 'WETH'}
+            <input
+              inputMode="decimal"
+              disabled={busy}
+              placeholder="0.00"
+              value={amount}
+              onChange={(e) => {
+                input(e.target.value)
+                setSelectedPercentage(undefined)
+                clear()
+              }}
+            />
+          </label>
+          <div className="amount-presets" role="group" aria-label="Set trade amount percentage">
+            {[10, 25, 50, 100].map((value) => {
+              const balance = spendableBalance
+              const presetAmount =
+                balance === undefined ? 0n : (balance * BigInt(value)) / 100n
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  aria-label={`Fill ${value}% of available ${sell ? m.symbol : 'WETH'}`}
+                  aria-pressed={selectedPercentage === value}
+                  disabled={
+                    busy ||
+                    !d.ready ||
+                    balance === undefined ||
+                    balance <= 0n ||
+                    presetAmount === 0n
+                  }
+                  onClick={() => {
+                    input(tokenAmount(presetAmount, spendableDecimals))
+                    setSelectedPercentage(value)
+                    clear()
+                  }}
+                >
+                  {value}%
+                </button>
+              )
+            })}
+          </div>
+          <div className="split small">
+            <span className="trade-balance-values">
+              WETH · {d.balances ? tokenAmount(d.balances.weth) : '—'} · {m.symbol || 'Token'} ·{' '}
+              {marketBalance?.value === undefined ? '—' : tokenAmount(marketBalance.value, m.decimals)}
+            </span>
+            {(d.balanceUpdating || marketBalance?.updating) ? (
+              <span className="balance-updating" role="status">
+                Updating…
+              </span>
+            ) : d.balanceError || marketBalance?.error ? (
+              <span className="balance-updating" role="status" title={d.balanceError || marketBalance?.error}>
+                {d.balances || marketBalance?.value !== undefined ? 'Last verified' : 'Unavailable'}
+              </span>
+            ) : (
+              d.lastBalanceRefreshMs !== undefined &&
+              d.settlement?.action === 'swap' &&
+              d.settlement.curve &&
+              eq(d.settlement.curve, m.curve) && (
+                <span className="balance-updating" role="status">
+                  Updated in {(d.lastBalanceRefreshMs / 1000).toFixed(1)}s
+                </span>
+              )
+            )}
+            {!sell && d.ready && (
+              <button className="link" onClick={() => d.show('wrap')}>
+                Wrap ETH
+              </button>
+            )}
+          </div>
+          <div className="split small">
+            <strong>Slippage</strong>
+            <div className="slips">
+              {[50, 100, 200].map((v) => (
+                <button
+                  key={v}
+                  disabled={busy}
+                  aria-pressed={slip === v}
+                  onClick={() => {
+                    clear()
+                    setSlip(v)
+                  }}
+                >
+                  {percentage(v)}
+                </button>
+              ))}
+            </div>
+          </div>
+          {error && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
+          {result && out && (
+            <>
+              <Rows
+                rows={[
+                  [
+                    out.sell ? 'Receive WETH' : 'Receive ' + m.symbol,
+                    tokenAmount(out.q.amountOut, out.outDecimals),
+                  ],
+                  ['Minimum output', tokenAmount(out.minimum, out.outDecimals) + ' ' + out.outUnit],
+                  ['Expected fee', tokenAmount(out.q.fee, out.feeDecimals) + ' ' + out.feeUnit],
+                  ['Quote block', String(result.block)],
+                ]}
+              />
+              {out.fill.kind === 'graduation-boundary' ? (
+                <>
+                  <p className="note">
+                    Only {tokenAmount(out.q.amountIn, out.inDecimals)} {out.inUnit} can fill. Reduce the order
+                    before approving.
+                  </p>
+                  <button
+                    className="minor full"
+                    onClick={() => {
+                      input(tokenAmount(out.q.amountIn, out.inDecimals))
+                      setSelectedPercentage(undefined)
+                      clear()
+                    }}
+                  >
+                    Use remaining amount
+                  </button>
+                </>
+              ) : d.ready ? (
+                <button className="primary full" onClick={() => d.review({ kind: 'trade', trade: result.t })}>
+                  Review {side}
+                </button>
+              ) : (
+                <WalletButton d={d} />
+              )}
+            </>
+          )}
+          <button className={(out ? 'minor' : 'primary') + ' full'} disabled={busy} onClick={request}>
+            {busy ? 'Reading curve…' : out ? 'Refresh quote' : 'Get quote'}
+          </button>
+        </>
+      )}
+    </div>
+  )
+}
+
+function Status({ m, detail }: { m: Market; detail: boolean }) {
+  const s = m.state,
+    p = progress(s)
+  return (
+    <div className="stack">
+      <h2>
+        <GraduationCap /> {detail ? 'Migration details' : 'Graduation'}
+      </h2>
+      <div className="badgebox">
+        <TokenImage metadataURI={m.metadataURI} alt={`${m.name} image`} />
+        <div>
+          <h3>{m.name}</h3>
+          <b>${m.symbol}</b>
+        </div>
+      </div>
+      <div className="split">
+        <strong>{p.stage}</strong>
+        <b>{p.percent}%</b>
+      </div>
+      <progress max="100" value={p.percent} aria-label="Graduation progress" />
+      <Rows
+        rows={[
+          [
+            p.byQuote ? 'Net reserve' : 'Price Q64',
+            p.byQuote ? tokenAmount(p.value) + ' WETH' : String(p.value),
+          ],
+          ['Goal', p.byQuote ? tokenAmount(p.target) + ' WETH' : String(p.target)],
+          ['Current curve fee', percentage(s.currentFeeBps)],
+          ['Config', '#' + String(s.configId)],
+          ['Confirmed block', String(m.snap.block)],
+        ]}
+      />
+      <div className="split small">
+        <Ext href={explorer + '/address/' + s.baseToken}>Token · {short(s.baseToken)}</Ext>
+        <Ext href={explorer + '/address/' + m.curve}>Curve · {short(m.curve)}</Ext>
+      </div>
+      {s.status === 3 && (
+        <Ext href={explorer + '/address/' + s.canonicalPool}>
+          View canonical pool · {short(s.canonicalPool)}
+        </Ext>
+      )}
+    </div>
+  )
+}
+
+export function Markets({ d, graduation, start }: { d: Desk; graduation: boolean; start: string }) {
+  const [value, input] = useState(start),
+    [lookup, update] = useState(start)
+  const [marketData, found] = useState<Market>()
+  const [list, draw] = useState<Awaited<ReturnType<typeof recent>>>([])
+  const marketList = useRef<HTMLDivElement>(null)
+  const [marketPage, setMarketPage] = useState(0)
+  const [marketPageSize, setMarketPageSize] = useState(4)
+  const [problem, warn] = useState(''),
+    [loading, wait] = useState(true),
+    [reload, again] = useState(0)
+  const [inputError, setInputError] = useState('')
+  const settlement = d.settlement
+  const swapSettlement =
+    settlement?.action === 'swap' &&
+    settlement.curve &&
+    (eq(lookup, settlement.curve) || (settlement.token && eq(lookup, settlement.token)))
+      ? settlement
+      : undefined
+  const settlementKey = swapSettlement?.hash ?? ''
+  const recentVersion = lookup ? 0 : d.version
+  useLayoutEffect(() => {
+    const listElement = marketList.current
+    const stack = listElement?.parentElement
+    if (!listElement || !stack) return
+    let frame = 0
+    const measure = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        if (window.matchMedia('(max-width: 790px)').matches) {
+          setMarketPageSize(Math.max(list.length, 1))
+          return
+        }
+        const card = listElement.querySelector<HTMLElement>('button')
+        const columns = Math.max(
+          1,
+          getComputedStyle(listElement).gridTemplateColumns.trim().split(/\s+/).length,
+        )
+        const children = [...stack.children] as HTMLElement[]
+        const stackGap = Number.parseFloat(getComputedStyle(stack).rowGap) || 0
+        const fixedHeight = children
+          .filter((child) => child !== listElement && !child.classList.contains('market-pagination'))
+          .reduce((height, child) => height + child.getBoundingClientRect().height, 0)
+        const gapHeight = Math.max(0, children.length - 1) * stackGap
+        const pager = stack.querySelector<HTMLElement>('.market-pagination')
+        const pagerHeight =
+          list.length > marketPageSize
+            ? (pager?.getBoundingClientRect().height || 34) + (pager ? 0 : stackGap)
+            : 0
+        const available = Math.max(0, stack.clientHeight - fixedHeight - gapHeight - pagerHeight)
+        const cardHeight = card?.getBoundingClientRect().height || 54
+        const listGap = Number.parseFloat(getComputedStyle(listElement).rowGap) || 0
+        const rows = Math.max(1, Math.floor((available + listGap) / (cardHeight + listGap)))
+        setMarketPageSize(columns * rows)
+      })
+    }
+    const observer = new ResizeObserver(measure)
+    observer.observe(stack)
+    observer.observe(listElement)
+    window.addEventListener('resize', measure)
+    measure()
+    return () => {
+      cancelAnimationFrame(frame)
+      observer.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  }, [list.length, lookup, marketData, marketPageSize])
+  const marketPageCount = Math.max(1, Math.ceil(list.length / marketPageSize))
+  useEffect(() => {
+    setMarketPage((current) => Math.min(current, marketPageCount - 1))
+  }, [marketPageCount])
+  useEffect(() => setMarketPage(0), [list.length, lookup])
+  useEffect(() => {
+    let active = true
+    wait(true)
+    warn('')
+    setInputError('')
+    ;(async () => {
+      try {
+        if (!lookup) {
+          const r = await recent(d.launches)
+          if (active) draw(r)
+        } else {
+          const known = d.launches.find((record) => eq(record.token, lookup) || eq(record.curve, lookup))
+          const transactionBlock = swapSettlement?.blockNumber
+          const minimumBlock =
+            known && transactionBlock
+              ? known.blockNumber > transactionBlock
+                ? known.blockNumber
+                : transactionBlock
+              : known?.blockNumber ?? transactionBlock
+          const r = await market(lookup, undefined, minimumBlock)
+          if (active) found(r)
+        }
+      } catch (e) {
+        if (active) warn(message(e))
+      } finally {
+        if (active) wait(false)
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [lookup, reload, recentVersion, d.launches, settlementKey])
+  function choose(target: string) {
+    try {
+      if (target) address(target)
+      input(target)
+      found(undefined)
+      update(target)
+      again((r) => r + 1)
+    } catch (e) {
+      setInputError(message(e))
+    }
+  }
+  const m = marketData
+  return (
+    <div className="grid">
+      <section className="panel">
+        {!m ? (
+          <div className="stack">
+            <h2>
+              <Search /> Find a market
+            </h2>
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault()
+                choose(value.trim())
+              }}
+            >
+              <label>
+                Token or curve address
+                <input
+                  required
+                  spellCheck="false"
+                  placeholder="0x…"
+                  value={value}
+                  onChange={(e) => {
+                    input(e.target.value)
+                    setInputError('')
+                  }}
+                />
+              </label>
+              {inputError && (
+                <p role="alert" className="error">
+                  {inputError}
+                </p>
+              )}
+              <button className="primary full" disabled={!value.trim() || loading}>
+                {loading && lookup ? 'Verifying market…' : 'Open market'}
+              </button>
+            </form>
+            {problem && (
+              <p role="alert" className="error">
+                {problem}
+              </p>
+            )}
+            {d.recentToken && (
+              <button className="link" onClick={() => choose(d.recentToken)}>
+                Last launch · {short(d.recentToken)}
+              </button>
+            )}
+            <div className="split">
+              <h3>Recent Ammora launches</h3>
+              <button
+                className="icon"
+                disabled={loading}
+                aria-label="Refresh recent launches"
+                onClick={() => choose('')}
+              >
+                <RefreshCw className={loading ? 'spin' : ''} />
+              </button>
+            </div>
+            {!loading && !list.length && !problem && (
+              <p>No recent launches found. Enter a token address.</p>
+            )}
+            {loading && !lookup && <p role="status">Reading GIWA Sepolia…</p>}
+            <div className="marketlist" ref={marketList}>
+              {list.slice(marketPage * marketPageSize, (marketPage + 1) * marketPageSize).map((x) => (
+                <button key={x.token} onClick={() => choose(x.token)} disabled={loading}>
+                  <Coins />
+                  <span>
+                    <b>{x.symbol ? '$' + x.symbol : short(x.token)}</b>
+                    <small>{x.name}</small>
+                  </span>
+                </button>
+              ))}
+            </div>
+            {marketPageCount > 1 && (
+              <nav className="pagination market-pagination" aria-label="Recent market pages">
+                <button
+                  type="button"
+                  disabled={marketPage === 0}
+                  onClick={() => setMarketPage((page) => page - 1)}
+                >
+                  Previous
+                </button>
+                {Array.from({ length: marketPageCount }, (_, index) => (
+                  <button
+                    type="button"
+                    key={index}
+                    aria-current={marketPage === index ? 'page' : undefined}
+                    aria-label={`Recent market page ${index + 1}`}
+                    onClick={() => setMarketPage(index)}
+                  >
+                    {index + 1}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  disabled={marketPage + 1 === marketPageCount}
+                  onClick={() => setMarketPage((page) => page + 1)}
+                >
+                  Next
+                </button>
+              </nav>
+            )}
+          </div>
+        ) : graduation ? (
+          <div className="stack">
+            <div className="split">
+              <h2>
+                <GraduationCap /> Graduation
+              </h2>
+              <button className="link" onClick={() => choose('')}>
+                Change
+              </button>
+            </div>
+            <ol className="stages">
+              {[
+                ['Bonding curve', 'Users trade tokens against WETH until the threshold is reached.'],
+                ['Ready to migrate', 'The final buy has settled. Migration requires its own confirmation.'],
+                ['Graduated pool', 'Liquidity moves to the canonical pool. Curve trades stop.'],
+              ].map(([title, text], i) => (
+                <li key={title} className={m.state.status >= i + 1 ? 'reached' : ''}>
+                  <b>{title}</b>
+                  <p>{text}</p>
+                </li>
+              ))}
+            </ol>
+            {m.state.status === 2 &&
+              (d.ready ? (
+                <button
+                  className="primary full"
+                  onClick={() => d.review({ kind: 'migrate', curve: m.curve })}
+                >
+                  Preview migration
+                </button>
+              ) : (
+                <WalletButton d={d} />
+              ))}
+          </div>
+        ) : (
+          <Ticket
+            m={m}
+            d={d}
+            update={(next) => found((existing) => (existing?.curve === next.curve ? next : existing))}
+            change={() => choose('')}
+          />
+        )}
+      </section>
+      <aside className="panel">
+        {m ? (
+          <>
+            <Status m={m} detail={graduation} />
+            {problem && (
+              <p className="note market-refresh-note" role="status">
+                Market refresh is delayed; showing the last verified state. {problem}
+              </p>
+            )}
+            <button className="minor full" disabled={loading} onClick={() => choose(m.curve)}>
+              <RefreshCw className={loading ? 'spin' : ''} /> {loading ? 'Updating market…' : 'Refresh market'}
+            </button>
+          </>
+        ) : (
+          <div className="stack">
+            <h2>
+              <ShieldCheck /> {graduation ? 'How graduation works' : 'Market checks'}
+            </h2>
+            <div className="badgebox">
+              <img src="/coin.svg" alt="" />
+              <div>
+                <h3>GIWA Sepolia</h3>
+                <b>Ammora V4 · WETH</b>
+              </div>
+            </div>
+            {graduation ? (
+              <>
+                <h3>From curve to pool</h3>
+                <p>
+                  Open a market to see its reserve, target and eligibility. The last purchase and pool
+                  migration are separate transactions.
+                </p>
+              </>
+            ) : (
+              <>
+                <h3>Check before trading</h3>
+                <p>
+                  Recent launches come from the shared Ammora factory. Anyone can create a token. Check the
+                  address and fee recipient before trading.
+                </p>
+                <p>
+                  Quotes use the selected curve. Review any required token approval separately before the
+                  trade.
+                </p>
+              </>
+            )}
+            <button className="minor full" onClick={() => d.show('guide')}>
+              Testnet guide
+            </button>
+          </div>
+        )}
+      </aside>
+    </div>
+  )
+}

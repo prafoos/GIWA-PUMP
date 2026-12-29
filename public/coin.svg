@@ -1,0 +1,14 @@
+<svg viewBox="0 0 120 116" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g stroke="#142441" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round">
+<path d="M14 31q0 9 9 9-9 0-9 10 0-10-9-10 9 0 9-9M99 5q0 12 11 12-11 0-11 12 0-12-11-12 11 0 11-12" fill="#ffcb36" stroke-width="2.4"/>
+<g transform="rotate(-16 62 59)"><ellipse cx="65" cy="63" rx="44" ry="47" fill="#f59920"/>
+<path d="M21 70 34 69M26 83l12-2M35 97l12-6M48 106l8-8M64 110l5-12M81 106l-1-10M96 96l-2-8M104 83l-7-6M109 67l-9-4M107 51l-8-3" stroke-width="2.2"/>
+<ellipse cx="60" cy="56" rx="44" ry="47" fill="#ffe252"/>
+<ellipse cx="60" cy="56" rx="35" ry="38" fill="#ffbf21" stroke="#dd7c0b" stroke-width="3"/>
+<path d="M28 56a33 36 0 0 1 55-26M37 21l4-2m5-2 7-2" stroke="#fff9be" stroke-width="5"/>
+<ellipse cx="48" cy="49" rx="4" ry="8.5" fill="#142441" stroke="none"/>
+<ellipse cx="70" cy="49" rx="4" ry="8.5" fill="#142441" stroke="none"/>
+<path d="M42 65c9 16 26 17 34-1M39 67l5-4m30-1 5 4"/>
+<path d="M36 59h6m34 0h6" stroke="#ff8b38" stroke-width="5"/>
+</g><path d="M102 77q0 11 10 11-10 0-10 11 0-11-10-11 10 0 10-11" fill="white" stroke-width="2.3"/>
+</g></svg>

@@ -1,0 +1,35 @@
+{
+  "name": "giwa-pump",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "@ammora-protocol/sdk": "0.4.4",
+    "@fontsource-variable/manrope": "6.0.0",
+    "@fontsource-variable/outfit": "6.0.0",
+    "lucide-react": "0.545.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "viem": "2.58.15"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "prettier": "3.10.3",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "verify": "node --import tsx tests/read-giwa.ts",
+    "preview": "vite preview"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

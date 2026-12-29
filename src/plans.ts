@@ -1,0 +1,647 @@
+import {
+  ammoraLaunchPoolV4Abi as curveAbi,
+  buildCreateAmmoraV4Launch,
+  buildCreateAmmoraV4Config,
+  parseAmmoraV4ConfigCreatedReceipt,
+  parseAmmoraV4LaunchCreatedReceipt,
+  parseAmmoraV4SwapReceipt,
+  parseAmmoraV4MigratedReceipt,
+  previewAmmoraPoolCreationFeeDistribution,
+  previewAmmoraLiquidityMigrationFee,
+  type AmmoraV4Config,
+} from '@ammora-protocol/sdk'
+import {
+  decodeFunctionResult,
+  encodeFunctionData,
+  erc20Abi,
+  parseAbi,
+  type Address,
+  type Hex,
+  type TransactionReceipt,
+} from 'viem'
+import { estimateL1Fee, estimateOperatorFee } from 'viem/op-stack'
+import {
+  amountText,
+  eq,
+  eth,
+  percentage,
+  rates,
+  requireThat,
+  tokenAmount,
+  tokenFields,
+  type Pin,
+  type TokenInput,
+} from './core'
+import {
+  chain,
+  client,
+  configAt,
+  checkBlock,
+  launch,
+  simulateProposal,
+  snapshot,
+  weth,
+  type Snapshot,
+} from './catalog'
+import { allowance, assetBalance, exactFill, market, quote, type Trade } from './markets'
+import { confirmOnce, type Payload, type Wallet } from './wallet'
+
+export type Intent =
+  | { kind: 'register'; bps: number }
+  | { kind: 'launch'; pin: Pin; token: TokenInput }
+  | { kind: 'trade'; trade: Trade }
+  | { kind: 'migrate'; curve: Address }
+  | { kind: 'wrap'; amount: bigint }
+export type Row = [string, string]
+type SentAction = 'register' | 'launch' | 'approve' | 'reset' | 'swap' | 'migrate' | 'wrap'
+type Details = {
+  display?: {
+    inUnit: string
+    outUnit: string
+    feeUnit: string
+    inDecimals: number
+    outDecimals: number
+    feeDecimals: number
+  }
+  action: SentAction
+  tx: Payload
+  title: string
+  rows: Row[]
+  pin?: Pin
+  minimum?: bigint
+  curve?: Address
+  token?: Address
+  asset?: Address
+}
+export type Plan = Details & {
+  account: Address
+  intent: Intent
+  deadline: bigint
+  snap: Snapshot
+  expires: number
+  gasCost: bigint
+  gas: bigint
+  l1: bigint
+  operatorFee: bigint
+  facts: string
+}
+const wrapAbi = parseAbi(['function deposit() payable', 'event Deposit(address indexed dst,uint256 wad)'])
+function policyRows(c: AmmoraV4Config): Row[] {
+  const r = rates(c)
+  return [
+    ['Total supply', amountText(c.totalSupply, c.tokenDecimals)],
+    ['Decimals', String(c.tokenDecimals)],
+    ['Quote token', c.quoteToken],
+    ['Curve fee', percentage(r.total)],
+    ['Owner / creator / protocol', [r.owner, r.creator, r.protocol].map(percentage).join(' / ')],
+    ['Owner fee recipient', c.partnerRecipient],
+    ['Pool creation fee', eth(c.poolCreationFee)],
+    [
+      'Graduation target',
+      c.migrationQuoteThreshold ? tokenAmount(c.migrationQuoteThreshold) + ' WETH' : 'Price threshold',
+    ],
+    ['Migration inventory', amountText(c.migrationBaseThreshold, c.tokenDecimals) + ' tokens'],
+    ['Migration pool', c.migrationMode === 0 ? 'Concentrated' : 'Compounding'],
+    ['Initial pool fee', percentage(c.postMigrationFeeBps)],
+    ['LP recipient', c.liquidityDistribution.partner],
+    [
+      'Permanent LP locks',
+      'Partner ' +
+        percentage(c.liquidityDistribution.partnerPermanentLockedBps) +
+        ' · creator ' +
+        percentage(c.liquidityDistribution.creatorPermanentLockedBps),
+    ],
+    ['Leftover recipient', c.leftoverReceiver],
+  ]
+}
+async function details(account: Address, intent: Intent, s: Snapshot, deadline: bigint): Promise<Details> {
+  const block = s.block
+  if (intent.kind === 'register') {
+    const { id, hash, config, segments } = await simulateProposal(account, intent.bps, block)
+    const { data } = buildCreateAmmoraV4Config(config, segments, account)
+    return {
+      action: 'register',
+      title: 'Register launch rules',
+      pin: { id, hash },
+      tx: { to: launch.configRegistry, data, value: 0n },
+      rows: [
+        ['Action', 'Register one reusable Config. No token is issued.'],
+        ['Owner', account],
+        ['Expected ID', '#' + id],
+        ['Config hash', hash],
+        ['Curve inventory', '800,000,000 tokens'],
+        ...policyRows(config),
+        ['Protocol migration fee', '0.2% of liquidity at graduation'],
+        ['Registration fee', '0 ETH'],
+      ],
+    }
+  }
+  if (intent.kind === 'launch') {
+    const e = await configAt(intent.pin, block),
+      t = tokenFields(intent.token)
+    const tx = buildCreateAmmoraV4Launch(
+      { ...t, tokenDecimals: e.config.tokenDecimals },
+      e.configId,
+      e.config.poolCreationFee,
+    )
+    const split = previewAmmoraPoolCreationFeeDistribution(tx.value)
+    return {
+      action: 'launch',
+      title: 'Launch ' + t.symbol,
+      pin: intent.pin,
+      tx: { ...tx, to: launch.factory },
+      rows: [
+        ['Action', 'Create a token and bonding curve. No initial buy.'],
+        ['Name', t.name],
+        ['Ticker', t.symbol],
+        ['Metadata URI', t.metadataURI],
+        ['Config', '#' + e.configId],
+        ['Config hash', e.configHash],
+        ...policyRows(e.config),
+        ['Creation split', eth(split.protocolFee) + ' protocol · ' + eth(split.partnerFee) + ' partner'],
+      ],
+    }
+  }
+  if (intent.kind === 'wrap') {
+    requireThat(intent.amount > 0n, 'Enter a positive amount to wrap.')
+    return {
+      action: 'wrap',
+      title: 'Wrap test ETH',
+      tx: {
+        to: weth,
+        data: encodeFunctionData({ abi: wrapAbi, functionName: 'deposit' }),
+        value: intent.amount,
+      },
+      rows: [
+        ['Receive', tokenAmount(intent.amount) + ' WETH'],
+        ['Conversion fee', '0 ETH'],
+        ['Next', 'Review any trade separately.'],
+      ],
+    }
+  }
+  const m = await market(
+    intent.kind === 'trade' ? intent.trade.curve : intent.curve,
+    s,
+    intent.kind === 'trade' ? intent.trade.minBlock : undefined,
+  )
+  const { state, curve, entry } = m
+  const identity: Row[] = [
+    ['Token', state.baseToken],
+    ['Curve', curve],
+    ['Config', '#' + entry.configId],
+    ['Config hash', entry.configHash],
+  ]
+  if (intent.kind === 'migrate') {
+    requireThat(state.status === 2, 'Only a curve that is ready can be migrated.')
+    const { transaction } = await m.sdk.planMigrateAtBlock(block)
+    requireThat(eq(transaction.to, curve) && !transaction.value, 'Unexpected migration target or value.')
+    const budget =
+      state.migrationQuoteThreshold > 0n && state.quoteReserve > state.migrationQuoteThreshold
+        ? state.migrationQuoteThreshold
+        : state.quoteReserve
+    const quoteFee = (budget * BigInt(entry.config.migrationQuoteFeeBps)) / 10000n
+    return {
+      action: 'migrate',
+      curve,
+      title: 'Migrate liquidity',
+      tx: { to: curve, data: transaction.data, value: 0n },
+      rows: [
+        ['Action', 'Move eligible curve reserves into the canonical pool.'],
+        ...identity,
+        ['Quote reserve', tokenAmount(state.quoteReserve) + ' WETH'],
+        ['Config migration fee', tokenAmount(quoteFee) + ' WETH'],
+        ['Protocol migration fee', '0.2% of migrated liquidity'],
+        [
+          'Est. protocol on net quote',
+          tokenAmount(previewAmmoraLiquidityMigrationFee(budget - quoteFee).protocolFee) + ' WETH',
+        ],
+        ...policyRows(entry.config),
+      ],
+    }
+  }
+  const t = intent.trade,
+    out = await quote(m, t)
+  exactFill(out)
+  const { q, minimum, tokenIn, fees, inUnit, outUnit, sell } = out
+  const [balance, permitted] = await Promise.all([
+    assetBalance(tokenIn, account),
+    allowance(tokenIn, account, curve),
+  ])
+  const cost = (n: bigint) => tokenAmount(n, out.feeDecimals) + ' ' + out.feeUnit
+  const spent = (n: bigint) => tokenAmount(n, out.inDecimals) + ' ' + inUnit
+  const received = (n: bigint) => tokenAmount(n, out.outDecimals) + ' ' + outUnit
+  requireThat(balance >= t.amount, 'Insufficient ' + inUnit + '. Balance is ' + spent(balance) + '.')
+  const rows: Row[] = [
+    ['Pay', spent(t.amount)],
+    ['Expected output', received(q.amountOut)],
+    ['Minimum received', received(minimum)],
+    ['Slippage limit', percentage(t.slippage)],
+    ['Trading fee included', cost(q.fee)],
+    ['Owner', cost(fees.partnerFee)],
+    ['Creator', cost(fees.creatorFee)],
+    ['Protocol', cost(fees.protocolFeeNet)],
+    ['Owner fee recipient', state.partnerRecipient],
+    ...identity,
+    ['Input asset', tokenIn],
+    ['Current allowance', spent(permitted)],
+    ['Recipient', account],
+  ]
+  if (permitted < t.amount) {
+    const reset = permitted > 0n,
+      amount = reset ? 0n : t.amount
+    const data = encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [curve, amount] })
+    return {
+      action: reset ? 'reset' : 'approve',
+      title: reset ? 'Clear old allowance' : 'Approve exact amount',
+      curve,
+      token: state.baseToken,
+      asset: tokenIn,
+      tx: { to: tokenIn, data, value: 0n },
+      rows: [
+        ['This signature', reset ? 'Reset allowance to zero' : 'Set allowance to ' + spent(amount)],
+        ['Spender', curve],
+        ['Approval fee', 'Network fee only'],
+        [
+          'Next',
+          reset
+            ? 'Preview approval again, then review the trade.'
+            : 'Trade is separate. Refresh the quote after approval.',
+        ],
+        ...rows,
+      ],
+    }
+  }
+  const data = encodeFunctionData({
+    abi: curveAbi,
+    functionName: 'swapExactInput',
+    args: [t.amount, minimum, sell, false, account, deadline],
+  })
+  return {
+    action: 'swap',
+    curve,
+    token: state.baseToken,
+    asset: tokenIn,
+    minimum,
+    display: {
+      inUnit,
+      outUnit,
+      feeUnit: out.feeUnit,
+      inDecimals: out.inDecimals,
+      outDecimals: out.outDecimals,
+      feeDecimals: out.feeDecimals,
+    },
+    tx: { to: curve, data, value: 0n },
+    title: (sell ? 'Sell ' : 'Buy ') + m.symbol,
+    rows: [
+      ...rows,
+      ['Expires on-chain', new Date(Number(deadline) * 1000).toISOString()],
+      ['Partial fills', 'Off'],
+    ],
+  }
+}
+
+export async function estimate(account: Address, tx: Payload) {
+  const args = { ...tx, account }
+  const [gas, gasPrice, nonce, sim, balance] = await Promise.all([
+    client.estimateGas(args),
+    client.getGasPrice(),
+    client.getTransactionCount({ address: account }),
+    client.call(args),
+    client.getBalance({ address: account }),
+  ])
+  const request = { ...args, chain, gas, nonce, maxFeePerGas: gasPrice, maxPriorityFeePerGas: 0n }
+  const [l1, operatorFee] = await Promise.all([
+    estimateL1Fee(client, request),
+    estimateOperatorFee(client, request),
+  ])
+  const gasCost = gas * gasPrice + l1 + operatorFee
+  requireThat(
+    balance >= gasCost + tx.value,
+    'Insufficient GIWA Sepolia ETH for value and estimated network fees.',
+  )
+  return { gas, gasCost, l1, operatorFee, simulation: sim.data }
+}
+export async function prepare(account: Address, intent: Intent, oldDeadline?: bigint): Promise<Plan> {
+  const s = await snapshot()
+  const deadline = oldDeadline ?? s.time + 300n
+  requireThat(deadline > s.time + 45n, 'The transaction deadline is too close. Preview again.')
+  const d = await details(account, intent, s, deadline)
+  const [{ gas, gasCost, l1, operatorFee, simulation }] = await Promise.all([
+    estimate(account, d.tx),
+    checkBlock(s),
+  ])
+  if (d.action === 'approve' || d.action === 'reset') {
+    requireThat(
+      simulation && decodeFunctionResult({ abi: erc20Abi, functionName: 'approve', data: simulation }),
+      'Approval simulation failed.',
+    )
+  }
+  if (d.action === 'swap' && intent.kind === 'trade') {
+    requireThat(simulation, 'Missing swap simulation result.')
+    const result = decodeFunctionResult({ abi: curveAbi, functionName: 'swapExactInput', data: simulation })
+    requireThat(
+      result.amountLeft === 0n && result.amountIn === intent.trade.amount && result.amountOut >= d.minimum!,
+      'Trade simulation differs from the reviewed limits.',
+    )
+  }
+  return {
+    ...d,
+    account,
+    intent,
+    deadline,
+    snap: s,
+    expires: Date.now() + 90000,
+    gas,
+    gasCost,
+    l1,
+    operatorFee,
+    facts: JSON.stringify([d.action, d.rows]),
+  }
+}
+export const submit = (provider: Wallet, plan: Plan, current: () => boolean) =>
+  confirmOnce(
+    provider,
+    plan,
+    async () => {
+      await checkBlock(plan.snap)
+      return prepare(plan.account, plan.intent, plan.deadline)
+    },
+    current,
+  )
+
+export type Result = {
+  title: string
+  rows: Row[]
+  action?: SentAction
+  confirmation?: 'confirmed' | 'incomplete'
+  pin?: Pin
+  token?: Address
+  curve?: Address
+  asset?: Address
+  account?: Address
+  creator?: Address
+  name?: string
+  symbol?: string
+  metadataURI?: string
+  metadataSyncing?: boolean
+  hash: Hex
+  blockNumber?: bigint
+  createdAt?: number
+}
+export type ReceiptFailureKind = 'pending' | 'reverted' | 'replaced' | 'cancelled' | 'rpc'
+
+export class ReceiptFailure extends Error {
+  constructor(
+    readonly kind: ReceiptFailureKind,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'ReceiptFailure'
+  }
+}
+
+function isBlockNotFoundError(error: unknown) {
+  const err = error as { name?: string; shortMessage?: string; message?: string }
+  return (
+    err?.name === 'BlockNotFoundError' ||
+    /BlockNotFoundError|Block at number \d+ could not be found/i.test(
+      `${err?.shortMessage || ''} ${err?.message || ''}`,
+    )
+  )
+}
+
+async function retryBlockNotFound<T>(request: () => Promise<T>): Promise<T> {
+  let lastError: unknown
+  for (let attempt = 0; attempt <= 3; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** (attempt - 1)))
+    try {
+      return await request()
+    } catch (error) {
+      lastError = error
+      if (!isBlockNotFoundError(error) || attempt === 3) throw error
+    }
+  }
+  throw lastError
+}
+
+export function classifyReceiptFailure(
+  error: unknown,
+  replacementReason?: 'repriced' | 'replaced' | 'cancelled',
+): ReceiptFailure {
+  if (replacementReason === 'cancelled')
+    return new ReceiptFailure('cancelled', 'The wallet cancelled this transaction. No launch was confirmed.')
+  if (replacementReason)
+    return new ReceiptFailure('replaced', 'The submitted transaction was replaced. Check the replacement in your wallet.')
+  const err = error as { name?: string; shortMessage?: string; message?: string }
+  const text = `${err?.name || ''} ${err?.shortMessage || ''} ${err?.message || ''}`
+  if (/revert/i.test(text))
+    return new ReceiptFailure('reverted', 'The transaction was mined but reverted. No token was launched.')
+  if (
+    isBlockNotFoundError(error) ||
+    /WaitForTransactionReceiptTimeout|timed out.*wait|receipt.*not found|transaction.*pending/i.test(text)
+  )
+    return new ReceiptFailure('pending', 'Transaction confirmation is still pending.')
+  if (/fetch failed|failed to fetch|network|socket|HTTP request failed|temporarily unavailable|RPC/i.test(text))
+    return new ReceiptFailure('rpc', 'GIWA RPC is temporarily unavailable. The transaction hash is saved; check it before retrying.')
+  return new ReceiptFailure('rpc', 'Unable to verify the transaction receipt. Its hash is saved; check the explorer before retrying.')
+}
+
+export function parseResult(p: Plan, r: TransactionReceipt): Result {
+  const hash = r.transactionHash
+  switch (p.action) {
+    case 'register': {
+      const c = parseAmmoraV4ConfigCreatedReceipt(r, launch.configRegistry)
+      requireThat(
+        eq(c.owner, p.account) && eq(c.configHash, p.pin!.hash) && eq(c.quoteToken, weth),
+        'Registration result differs. Reconcile on the explorer.',
+      )
+      return {
+        title: 'Config registered',
+        hash,
+        pin: { id: c.configId, hash: c.configHash },
+        rows: [
+          ['Approved preset', String(c.configId) + ':' + c.configHash],
+          ['Next', 'Review your token launch separately.'],
+        ],
+      }
+    }
+    case 'launch': {
+      const c = parseAmmoraV4LaunchCreatedReceipt(r, launch.factory)
+      requireThat(
+        c.protocolVersion === 4 &&
+          c.receiptBlockNumber === r.blockNumber &&
+          eq(c.creator, p.account) &&
+          c.configId === p.pin!.id &&
+          eq(c.configHash, p.pin!.hash),
+        'Launch receipt differs from the Config.',
+      )
+      requireThat(p.intent.kind === 'launch', 'Launch intent is missing.')
+      return {
+        title: 'Token launched',
+        confirmation: 'confirmed',
+        hash,
+        token: c.token,
+        curve: c.curve,
+        creator: c.creator,
+        pin: { id: c.configId, hash: c.configHash },
+        name: p.intent.token.name.trim(),
+        symbol: p.intent.token.ticker.trim().toUpperCase(),
+        metadataURI: c.metadataURI,
+        rows: [
+          ['Token', c.token],
+          ['Curve', c.curve],
+          ['Creator', c.creator],
+        ],
+      }
+    }
+    case 'swap': {
+      requireThat(p.intent.kind === 'trade', 'Incorrect receipt type.')
+      const t = p.intent.trade,
+        v = parseAmmoraV4SwapReceipt(r, t.curve, {
+          trader: p.account,
+          recipient: p.account,
+          baseForQuote: t.side === 'sell',
+          requestedAmountIn: t.amount,
+          minimumAmountOut: p.minimum,
+        })
+      requireThat(v.amountLeft === 0n, 'Unexpected partial fill. Check the receipt.')
+      const f = p.display!
+      return {
+        title: 'Trade confirmed',
+        hash,
+        curve: t.curve,
+        rows: [
+          ['Input used', tokenAmount(v.consumedAmountIn, f.inDecimals) + ' ' + f.inUnit],
+          ['Output', tokenAmount(v.amountOut, f.outDecimals) + ' ' + f.outUnit],
+          ['Fee', tokenAmount(v.fee, f.feeDecimals) + ' ' + f.feeUnit],
+        ],
+      }
+    }
+    case 'migrate': {
+      const m = parseAmmoraV4MigratedReceipt(r, p.tx.to)
+      return {
+        title: 'Liquidity migrated',
+        hash,
+        curve: p.curve,
+        rows: [['Canonical pool', m.canonicalPool]],
+      }
+    }
+    default:
+      return {
+        title:
+          p.action === 'wrap'
+            ? 'ETH wrapped'
+            : p.action === 'reset'
+              ? 'Allowance cleared'
+              : 'Approval confirmed',
+        hash,
+        rows: [['Next', 'Refresh balances and get a new quote. No trade has been sent.']],
+      }
+  }
+}
+async function verifiedReceipt(p: Plan, hash: Hex, receipt: TransactionReceipt) {
+  const [tx, block] = await retryBlockNotFound(() =>
+    Promise.all([
+      client.getTransaction({ hash }),
+      client.getBlock({ blockNumber: receipt.blockNumber }),
+    ]),
+  ).catch((error: unknown) => {
+    if (isBlockNotFoundError(error))
+      throw new ReceiptFailure('pending', 'Transaction confirmation is still pending.')
+    throw error
+  })
+  if (!eq(receipt.blockHash, block.hash))
+    throw new ReceiptFailure('pending', 'The receipt block is no longer canonical. Check the transaction again.')
+  requireThat(
+    eq(tx.from, p.account) &&
+      tx.to &&
+      eq(tx.to, p.tx.to) &&
+      tx.value === p.tx.value &&
+      eq(tx.input, p.tx.data),
+    'Cannot match this receipt to your reviewed request.',
+  )
+  return block
+}
+
+export async function reconcile(
+  p: Plan,
+  hash: Hex,
+  onIncluded?: (receipt: TransactionReceipt) => void,
+) {
+  let replacementReason: 'repriced' | 'replaced' | 'cancelled' | undefined
+  let includedReceipt: TransactionReceipt
+  try {
+    includedReceipt = await retryBlockNotFound(() =>
+      client.waitForTransactionReceipt({
+        hash,
+        confirmations: 1,
+        pollingInterval: 800,
+        timeout: 100000,
+        onReplaced: ({ reason }) => {
+          replacementReason = reason
+        },
+      }),
+    )
+  } catch (error) {
+    throw classifyReceiptFailure(error, replacementReason)
+  }
+  if (replacementReason) throw classifyReceiptFailure(undefined, replacementReason)
+  if (!eq(includedReceipt.transactionHash, hash))
+    throw new ReceiptFailure('replaced', 'The submitted transaction was replaced. Check your wallet activity.')
+  if (includedReceipt.status === 'success') {
+    await verifiedReceipt(p, hash, includedReceipt)
+    if (p.action === 'swap') parseResult(p, includedReceipt)
+    onIncluded?.(includedReceipt)
+  }
+
+  replacementReason = undefined
+  let receipt: TransactionReceipt
+  try {
+    receipt = await retryBlockNotFound(() =>
+      client.waitForTransactionReceipt({
+        hash,
+        confirmations: 2,
+        pollingInterval: 2200,
+        timeout: 100000,
+        onReplaced: ({ reason }) => {
+          replacementReason = reason
+        },
+      }),
+    )
+  } catch (error) {
+    throw classifyReceiptFailure(error, replacementReason)
+  }
+  if (replacementReason) throw classifyReceiptFailure(undefined, replacementReason)
+  if (!eq(receipt.transactionHash, hash))
+    throw new ReceiptFailure('replaced', 'The submitted transaction was replaced. Check your wallet activity.')
+  if (receipt.status !== 'success')
+    throw new ReceiptFailure('reverted', 'The transaction was mined but reverted. No token was launched.')
+  const block = await verifiedReceipt(p, hash, receipt)
+  let result: Result
+  try {
+    result = parseResult(p, receipt)
+  } catch (error) {
+    if (p.action !== 'launch') throw error
+    result = {
+      title: 'Transaction confirmed',
+      confirmation: 'incomplete',
+      hash,
+      pin: p.pin,
+      creator: p.account,
+      name: p.intent.kind === 'launch' ? p.intent.token.name.trim() : undefined,
+      symbol: p.intent.kind === 'launch' ? p.intent.token.ticker.trim().toUpperCase() : undefined,
+      metadataURI: p.rows.find(([label]) => label === 'Metadata URI')?.[1],
+      metadataSyncing: true,
+      rows: [['Status', 'The transaction succeeded. Verified launch details are still syncing.']],
+    }
+  }
+  result.action = p.action
+  result.account = p.account
+  result.token = result.token ?? p.token
+  result.asset = p.asset
+  result.curve = result.curve ?? p.curve
+  result.blockNumber = receipt.blockNumber
+  result.createdAt = Number(block.timestamp) * 1000
+  if (result.pin && p.action !== 'launch') await configAt(result.pin, receipt.blockNumber)
+  return result
+}
