@@ -342,7 +342,7 @@ export function Markets({ d, graduation, start }: { d: Desk; graduation: boolean
       ? settlement
       : undefined
   const settlementKey = swapSettlement?.hash ?? ''
-  const recentVersion = lookup ? 0 : d.version
+  const recentVersion = d.version
   useLayoutEffect(() => {
     const listElement = marketList.current
     const stack = listElement?.parentElement

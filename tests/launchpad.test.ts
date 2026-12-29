@@ -42,7 +42,13 @@ import {
   type MarketBalanceRecord,
   type Quote,
 } from '../src/markets'
-import { classifyReceiptFailure, parseResult, type Plan } from '../src/plans'
+import {
+  classifyReceiptFailure,
+  parseResult,
+  ReceiptFailure,
+  retryConfirmationRead,
+  type Plan,
+} from '../src/plans'
 import { confirmOnce, sameReview, type Reviewed, type Wallet } from '../src/wallet'
 import {
   collectLaunchPages,
@@ -553,6 +559,46 @@ test('receipt failures distinguish pending, revert, replacement, cancellation, a
   assert.equal(classifyReceiptFailure(new Error('replacement'), 'replaced').kind, 'replaced')
   assert.equal(classifyReceiptFailure(new Error('replacement'), 'cancelled').kind, 'cancelled')
   assert.equal(classifyReceiptFailure(new Error('fetch failed')).kind, 'rpc')
+})
+
+test('confirmation polling retries transient RPC failures every three seconds and stays pending at deadline', async () => {
+  let now = 0
+  let calls = 0
+  const waits: number[] = []
+  const result = await retryConfirmationRead(
+    async () => {
+      calls++
+      if (calls < 3) throw new Error('BlockNotFoundError: Block at number 123 could not be found.')
+      return 'verified receipt'
+    },
+    10000,
+    () => now,
+    async (milliseconds) => {
+      waits.push(milliseconds)
+      now += milliseconds
+    },
+  )
+  assert.equal(result, 'verified receipt')
+  assert.equal(calls, 3)
+  assert.deepEqual(waits, [3000, 3000])
+
+  let pendingNow = 0
+  let pendingCalls = 0
+  await assert.rejects(
+    retryConfirmationRead(
+      async () => {
+        pendingCalls++
+        throw new Error('temporarily unavailable')
+      },
+      6000,
+      () => pendingNow,
+      async (milliseconds) => {
+        pendingNow += milliseconds
+      },
+    ),
+    (error: unknown) => error instanceof ReceiptFailure && error.kind === 'pending',
+  )
+  assert.equal(pendingCalls, 2)
 })
 
 test('automatic paginated discovery retries RPC errors and deduplicates creator launches', async () => {

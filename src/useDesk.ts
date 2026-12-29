@@ -45,6 +45,13 @@ type Dialog =
   | 'recovery'
   | null
 type Account = { account: Address; chain: number }
+type PendingConfirmation = {
+  hash: Hex
+  action: Plan['action']
+  checking: boolean
+  error?: string
+  terminal?: boolean
+}
 const allowlist: string = import.meta.env.VITE_APPROVED_CONFIGS?.trim() || ''
 const localKey = 'giwa-pump.v1.91342.operator'
 function cached(key: string) {
@@ -74,6 +81,9 @@ export function useDesk() {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const [successToast, setSuccessToast] = useState('')
+  const [pendingConfirmations, setPendingConfirmations] = useState<PendingConfirmation[]>([])
+  const pendingPlans = useRef(new Map<string, Plan>())
+  const pendingChecks = useRef(new Set<string>())
   const successToastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   useEffect(
     () => () => {
@@ -520,6 +530,156 @@ export function useDesk() {
       if (current === epoch.current) setBusy('')
     }
   }
+  function refreshAfterIncluded(
+    submittedPlan: Plan,
+    submittedAccount: Address,
+    includedReceipt: import('viem').TransactionReceipt,
+  ) {
+    const activeWallet = walletRef.current
+    if (
+      !activeWallet ||
+      activeWallet.chain !== network.id ||
+      !eq(activeWallet.account, submittedAccount)
+    )
+      return
+    const receivedAt = performance.now()
+    setSettlement({
+      hash: includedReceipt.transactionHash,
+      action: submittedPlan.action,
+      account: submittedAccount,
+      blockNumber: includedReceipt.blockNumber,
+      token: submittedPlan.token,
+      curve: submittedPlan.curve,
+      asset: submittedPlan.asset,
+    })
+    const tradeScope =
+      submittedPlan.token && submittedPlan.asset && submittedPlan.curve
+        ? {
+            token: submittedPlan.token,
+            inputAsset: submittedPlan.asset,
+            spender: submittedPlan.curve,
+          }
+        : {}
+    void refreshBalances(
+      { ...tradeScope, minimumBlock: includedReceipt.blockNumber },
+      receivedAt,
+    )
+  }
+  function completeConfirmed(
+    done: Result,
+    submittedPlan: Plan,
+    submittedAccount: Address,
+    submittedHash: Hex,
+    ownsPendingModal: boolean,
+  ) {
+    if (done.pin && !allowlist) remember(done.pin.id + ':' + done.pin.hash)
+    setVersion((n) => n + 1)
+    if (ownsPendingModal || !working.current) {
+      receiptRef.current = done
+      setReceipt(done)
+    }
+    if (ownsPendingModal) {
+      setHash(undefined)
+      setModal(null)
+    }
+    showSuccessToast(done.title)
+    const balanceScope =
+      submittedPlan.token && submittedPlan.asset && submittedPlan.curve
+        ? {
+            token: submittedPlan.token,
+            inputAsset: submittedPlan.asset,
+            spender: submittedPlan.curve,
+          }
+        : done.token && done.curve && submittedPlan.action === 'launch'
+          ? { token: done.token, inputAsset: done.token, spender: done.curve }
+          : {}
+    void refreshBalances(
+      { ...balanceScope, minimumBlock: done.blockNumber },
+      performance.now(),
+    )
+    if (done.token && done.curve && done.creator && done.pin) {
+      save('gp.token', done.token)
+      const record: LaunchRecord = {
+        chainId: network.id,
+        wallet: submittedAccount,
+        token: done.token,
+        curve: done.curve,
+        creator: done.creator,
+        configId: done.pin.id,
+        configHash: done.pin.hash,
+        txHash: submittedHash,
+        blockNumber: done.blockNumber ?? 0n,
+        createdAt: done.createdAt,
+        metadataURI: done.metadataURI,
+      }
+      let currentRecords = mergeLaunchRecords([...readLaunchHistory(submittedAccount), record])
+      try {
+        currentRecords = saveLaunch(record)
+      } catch {
+        const current = walletRef.current
+        if (current && eq(current.account, submittedAccount))
+          setHistoryError(
+            'Launch confirmed, but local history storage is unavailable. The verified token remains visible this session.',
+          )
+      }
+      const activeWallet = walletRef.current
+      if (activeWallet && eq(activeWallet.account, submittedAccount))
+        mergeWalletRecords(submittedAccount, currentRecords)
+      if (submittedPlan.intent.kind === 'launch') {
+        if (activeWallet && eq(activeWallet.account, submittedAccount)) setHistoryPending(true)
+        const pendingReceipt: Result = {
+          ...done,
+          name: submittedPlan.intent.token.name.trim(),
+          symbol: submittedPlan.intent.token.ticker.trim().toUpperCase(),
+          metadataSyncing: true,
+        }
+        if (ownsPendingModal || !working.current) {
+          receiptRef.current = pendingReceipt
+          setReceipt(pendingReceipt)
+        }
+        void hydrateLaunchRecord(record)
+          .then((hydrated) => {
+            let updated = mergeLaunchRecords([...currentRecords, hydrated])
+            try {
+              updated = saveLaunch(hydrated)
+            } catch {
+              // Keep the confirmed record and fetched identity in memory for this session.
+            }
+            const currentWallet = walletRef.current
+            if (currentWallet && eq(currentWallet.account, submittedAccount)) {
+              mergeWalletRecords(submittedAccount, updated)
+              setHistoryPending(false)
+            }
+            setReceipt((current) => {
+              if (current && current.hash === submittedHash) {
+                const resolved = {
+                  ...current,
+                  name: hydrated.name || short(hydrated.token),
+                  symbol: hydrated.symbol,
+                  metadataSyncing: false,
+                }
+                receiptRef.current = resolved
+                return resolved
+              }
+              return current
+            })
+          })
+          .catch(() => {
+            const currentWallet = walletRef.current
+            if (currentWallet && eq(currentWallet.account, submittedAccount)) setHistoryPending(false)
+            setReceipt((current) => {
+              if (current && current.hash === submittedHash) {
+                const resolved = { ...current, metadataSyncing: false }
+                receiptRef.current = resolved
+                return resolved
+              }
+              return current
+            })
+          })
+      }
+    }
+    if (done.confirmation === 'incomplete') void syncHistory()
+  }
   async function confirm() {
     const provider = injected()
     const submittedPlan = plan
@@ -539,7 +699,6 @@ export function useDesk() {
     setModal('busy')
     setBusy('Rechecking the plan. Confirm in your wallet when ready.')
     let submitted: Hex | undefined
-    let confirmationPending = false
     try {
       submitted = await submit(provider, submittedPlan, () => current === epoch.current)
       setLast(submitted)
@@ -548,122 +707,9 @@ export function useDesk() {
       setBusy('Waiting for the transaction receipt…')
       const done = await reconcile(submittedPlan, submitted, (includedReceipt) => {
         setBusy('Confirming transaction…')
-        const activeWallet = walletRef.current
-        if (
-          !activeWallet ||
-          activeWallet.chain !== network.id ||
-          !eq(activeWallet.account, submittedAccount)
-        )
-          return
-        const receivedAt = performance.now()
-        setSettlement({
-          hash: includedReceipt.transactionHash,
-          action: submittedPlan.action,
-          account: submittedAccount,
-          blockNumber: includedReceipt.blockNumber,
-          token: submittedPlan.token,
-          curve: submittedPlan.curve,
-          asset: submittedPlan.asset,
-        })
-        const tradeScope =
-          submittedPlan.token && submittedPlan.asset && submittedPlan.curve
-            ? {
-                token: submittedPlan.token,
-                inputAsset: submittedPlan.asset,
-                spender: submittedPlan.curve,
-              }
-            : {}
-        void refreshBalances(
-          { ...tradeScope, minimumBlock: includedReceipt.blockNumber },
-          receivedAt,
-        )
+        refreshAfterIncluded(submittedPlan, submittedAccount, includedReceipt)
       })
-      if (done.pin && !allowlist) remember(done.pin.id + ':' + done.pin.hash)
-      setVersion((n) => n + 1)
-      receiptRef.current = done
-      setReceipt(done)
-      setModal('done')
-      showSuccessToast(done.title)
-      if (done.token && done.curve && done.creator && done.pin) {
-        save('gp.token', done.token)
-        const record: LaunchRecord = {
-          chainId: network.id,
-          wallet: submittedAccount,
-          token: done.token,
-          curve: done.curve,
-          creator: done.creator,
-          configId: done.pin.id,
-          configHash: done.pin.hash,
-          txHash: submitted,
-          blockNumber: done.blockNumber ?? 0n,
-          createdAt: done.createdAt,
-          metadataURI: done.metadataURI,
-        }
-        let currentRecords = mergeLaunchRecords([...readLaunchHistory(submittedAccount), record])
-        try {
-          currentRecords = saveLaunch(record)
-        } catch {
-          const current = walletRef.current
-          if (current && eq(current.account, submittedAccount))
-            setHistoryError(
-              'Launch confirmed, but local history storage is unavailable. The verified token remains visible this session.',
-            )
-        }
-        const activeWallet = walletRef.current
-        if (activeWallet && eq(activeWallet.account, submittedAccount))
-          mergeWalletRecords(submittedAccount, currentRecords)
-        if (submittedPlan.intent.kind === 'launch') {
-          if (activeWallet && eq(activeWallet.account, submittedAccount)) setHistoryPending(true)
-          const pendingReceipt: Result = {
-            ...done,
-            name: submittedPlan.intent.token.name.trim(),
-            symbol: submittedPlan.intent.token.ticker.trim().toUpperCase(),
-            metadataSyncing: true,
-          }
-          receiptRef.current = pendingReceipt
-          setReceipt(pendingReceipt)
-          void hydrateLaunchRecord(record)
-            .then((hydrated) => {
-              let updated = mergeLaunchRecords([...currentRecords, hydrated])
-              try {
-                updated = saveLaunch(hydrated)
-              } catch {
-                // Keep the confirmed record and fetched identity in memory for this session.
-              }
-              const currentWallet = walletRef.current
-              if (currentWallet && eq(currentWallet.account, submittedAccount)) {
-                mergeWalletRecords(submittedAccount, updated)
-                setHistoryPending(false)
-              }
-              setReceipt((current) => {
-                if (current && current.hash === submitted) {
-                  const resolved = {
-                    ...current,
-                    name: hydrated.name || short(hydrated.token),
-                    symbol: hydrated.symbol,
-                    metadataSyncing: false,
-                  }
-                  receiptRef.current = resolved
-                  return resolved
-                }
-                return current
-              })
-            })
-            .catch(() => {
-              const currentWallet = walletRef.current
-              if (currentWallet && eq(currentWallet.account, submittedAccount)) setHistoryPending(false)
-              setReceipt((current) => {
-                if (current && current.hash === submitted) {
-                  const resolved = { ...current, metadataSyncing: false }
-                  receiptRef.current = resolved
-                  return resolved
-                }
-                return current
-              })
-            })
-        }
-      }
-      if (done.confirmation === 'incomplete') void syncHistory()
+      completeConfirmed(done, submittedPlan, submittedAccount, submitted, true)
     } catch (e) {
       const activeWallet = walletRef.current
       if (submitted && activeWallet && eq(activeWallet.account, submittedAccount)) {
@@ -678,10 +724,15 @@ export function useDesk() {
         void refreshBalances(tradeScope)
       }
       if (submitted && e instanceof ReceiptFailure && e.kind === 'pending') {
-        confirmationPending = true
+        const key = submitted.toLowerCase()
+        pendingPlans.current.set(key, submittedPlan)
+        setPendingConfirmations((current) => [
+          ...current.filter((item) => item.hash.toLowerCase() !== key),
+          { hash: submitted!, action: submittedPlan.action, checking: false },
+        ])
         setError('')
-        setModal('busy')
-        setBusy('Confirming transaction…')
+        setHash(undefined)
+        setModal(null)
       } else {
         setError(message(e))
         setModal('problem')
@@ -689,8 +740,51 @@ export function useDesk() {
     } finally {
       working.current = false
       setWaiting(false)
-      setBusy(confirmationPending ? 'Confirming transaction…' : '')
+      setBusy('')
       setPlan(undefined)
+    }
+  }
+  async function checkPending(raw: Hex) {
+    const key = raw.toLowerCase()
+    const pendingPlan = pendingPlans.current.get(key)
+    if (!pendingPlan || pendingChecks.current.has(key)) return
+    pendingChecks.current.add(key)
+    setPendingConfirmations((current) =>
+      current.map((item) =>
+        item.hash.toLowerCase() === key ? { ...item, checking: true, error: undefined } : item,
+      ),
+    )
+    try {
+      const done = await reconcile(pendingPlan, raw, (includedReceipt) =>
+        refreshAfterIncluded(pendingPlan, pendingPlan.account, includedReceipt),
+      )
+      pendingPlans.current.delete(key)
+      setPendingConfirmations((current) => current.filter((item) => item.hash.toLowerCase() !== key))
+      completeConfirmed(done, pendingPlan, pendingPlan.account, raw, false)
+    } catch (error) {
+      const terminal =
+        error instanceof ReceiptFailure &&
+        (error.kind === 'reverted' || error.kind === 'replaced' || error.kind === 'cancelled')
+      if (terminal) pendingPlans.current.delete(key)
+      setPendingConfirmations((current) =>
+        current.map((item) =>
+          item.hash.toLowerCase() === key
+            ? {
+                ...item,
+                checking: false,
+                terminal,
+                error: error instanceof ReceiptFailure && error.kind === 'pending' ? undefined : message(error),
+              }
+            : item,
+        ),
+      )
+    } finally {
+      pendingChecks.current.delete(key)
+      setPendingConfirmations((current) =>
+        current.map((item) =>
+          item.hash.toLowerCase() === key ? { ...item, checking: false } : item,
+        ),
+      )
     }
   }
   async function recover(raw: Hex) {
@@ -792,6 +886,7 @@ export function useDesk() {
     modal,
     busy,
     successToast,
+    pendingConfirmations,
     error,
     balances: walletBalances,
     marketBalances,
@@ -820,6 +915,7 @@ export function useDesk() {
     disconnect,
     review,
     confirm,
+    checkPending,
     probe,
     importOwn,
     choose: (x: Entry) => {

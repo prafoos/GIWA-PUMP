@@ -482,6 +482,31 @@ export function Dialogs({
           {d.successToast}
         </div>
       )}
+      {d.pendingConfirmations.length > 0 && (
+        <div className="pending-confirmations">
+          {d.pendingConfirmations.map((item) => (
+            <section className="pending-confirmation" key={item.hash} aria-live="polite">
+              <strong>Transaction confirmation remains unresolved.</strong>
+              {item.error && (
+                <p className="error" role="alert">
+                  {item.error}
+                </p>
+              )}
+              <div className="split">
+                <button
+                  className="minor"
+                  type="button"
+                  disabled={item.checking || item.terminal}
+                  onClick={() => void d.checkPending(item.hash)}
+                >
+                  {item.checking ? 'Checking status…' : 'Check status'}
+                </button>
+                <Ext href={explorer + '/tx/' + item.hash}>View transaction · {short(item.hash)}</Ext>
+              </div>
+            </section>
+          ))}
+        </div>
+      )}
       <dialog
         ref={ref}
         className={modal === 'review' ? 'review-dialog' : undefined}
@@ -496,7 +521,7 @@ export function Dialogs({
         }}
       >
         <div className={modal === 'review' ? 'inside review-inside' : 'inside'}>
-          {d.successToast && modal === 'done' && (
+          {d.successToast && modal && (
             <p className="success-toast" role="status">
               {d.successToast}
             </p>

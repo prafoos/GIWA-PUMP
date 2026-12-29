@@ -410,18 +410,41 @@ function isBlockNotFoundError(error: unknown) {
   )
 }
 
-async function retryBlockNotFound<T>(request: () => Promise<T>): Promise<T> {
+function isTemporaryReceiptError(error: unknown) {
+  if (error instanceof ReceiptFailure) return error.kind === 'pending' || error.kind === 'rpc'
+  const err = error as { name?: string; shortMessage?: string; message?: string }
+  const text = `${err?.name || ''} ${err?.shortMessage || ''} ${err?.message || ''}`
+  return (
+    isBlockNotFoundError(error) ||
+    /WaitForTransactionReceiptTimeout|timed?\s*out|timeout|receipt.*not found|transaction.*pending|fetch failed|failed to fetch|network|socket|HTTP request failed|temporarily unavailable|RPC|429|rate limit|too many requests|50[234]/i.test(
+      text,
+    )
+  )
+}
+
+export async function retryConfirmationRead<T>(
+  request: () => Promise<T>,
+  deadline: number,
+  now: () => number = Date.now,
+  pause: (milliseconds: number) => Promise<void> = (milliseconds) =>
+    new Promise((resolve) => setTimeout(resolve, milliseconds)),
+): Promise<T> {
   let lastError: unknown
-  for (let attempt = 0; attempt <= 3; attempt++) {
-    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** (attempt - 1)))
+  while (now() < deadline) {
+    const started = now()
     try {
       return await request()
     } catch (error) {
       lastError = error
-      if (!isBlockNotFoundError(error) || attempt === 3) throw error
+      if (!isTemporaryReceiptError(error)) throw error
     }
+    const remaining = deadline - now()
+    if (remaining <= 0) break
+    const untilNextPoll = Math.max(0, 3000 - (now() - started))
+    if (untilNextPoll > 0) await pause(Math.min(untilNextPoll, remaining))
   }
-  throw lastError
+  if (lastError instanceof ReceiptFailure && lastError.kind === 'pending') throw lastError
+  throw new ReceiptFailure('pending', 'Transaction confirmation remains unresolved.')
 }
 
 export function classifyReceiptFailure(
@@ -540,16 +563,10 @@ export function parseResult(p: Plan, r: TransactionReceipt): Result {
   }
 }
 async function verifiedReceipt(p: Plan, hash: Hex, receipt: TransactionReceipt) {
-  const [tx, block] = await retryBlockNotFound(() =>
-    Promise.all([
-      client.getTransaction({ hash }),
-      client.getBlock({ blockNumber: receipt.blockNumber }),
-    ]),
-  ).catch((error: unknown) => {
-    if (isBlockNotFoundError(error))
-      throw new ReceiptFailure('pending', 'Transaction confirmation is still pending.')
-    throw error
-  })
+  const [tx, block] = await Promise.all([
+    client.getTransaction({ hash }),
+    client.getBlock({ blockNumber: receipt.blockNumber }),
+  ])
   if (!eq(receipt.blockHash, block.hash))
     throw new ReceiptFailure('pending', 'The receipt block is no longer canonical. Check the transaction again.')
   requireThat(
@@ -563,63 +580,67 @@ async function verifiedReceipt(p: Plan, hash: Hex, receipt: TransactionReceipt) 
   return block
 }
 
+async function waitForVerifiedReceipt(
+  p: Plan,
+  hash: Hex,
+  confirmations: 1 | 2,
+  deadline: number,
+) {
+  return retryConfirmationRead(async () => {
+    let replacementReason: 'repriced' | 'replaced' | 'cancelled' | undefined
+    try {
+      const receipt = await client.waitForTransactionReceipt({
+        hash,
+        confirmations,
+        pollingInterval: 1000,
+        timeout: Math.max(1, Math.min(2000, deadline - Date.now())),
+        onReplaced: ({ reason }) => {
+          replacementReason = reason
+        },
+      })
+      if (replacementReason) throw classifyReceiptFailure(undefined, replacementReason)
+      if (!eq(receipt.transactionHash, hash))
+        throw new ReceiptFailure('replaced', 'The submitted transaction was replaced. Check your wallet activity.')
+      const block = receipt.status === 'success' ? await verifiedReceipt(p, hash, receipt) : undefined
+      if (confirmations === 1 && p.action === 'swap' && receipt.status === 'success')
+        parseResult(p, receipt)
+      return { receipt, block }
+    } catch (error) {
+      if (replacementReason) throw classifyReceiptFailure(undefined, replacementReason)
+      throw error
+    }
+  }, deadline)
+}
+
 export async function reconcile(
   p: Plan,
   hash: Hex,
   onIncluded?: (receipt: TransactionReceipt) => void,
 ) {
-  let replacementReason: 'repriced' | 'replaced' | 'cancelled' | undefined
-  let includedReceipt: TransactionReceipt
+  const deadline = Date.now() + 120_000
+  let included: Awaited<ReturnType<typeof waitForVerifiedReceipt>>
   try {
-    includedReceipt = await retryBlockNotFound(() =>
-      client.waitForTransactionReceipt({
-        hash,
-        confirmations: 1,
-        pollingInterval: 800,
-        timeout: 100000,
-        onReplaced: ({ reason }) => {
-          replacementReason = reason
-        },
-      }),
-    )
+    included = await waitForVerifiedReceipt(p, hash, 1, deadline)
   } catch (error) {
-    throw classifyReceiptFailure(error, replacementReason)
+    if (error instanceof ReceiptFailure) throw error
+    throw classifyReceiptFailure(error)
   }
-  if (replacementReason) throw classifyReceiptFailure(undefined, replacementReason)
-  if (!eq(includedReceipt.transactionHash, hash))
-    throw new ReceiptFailure('replaced', 'The submitted transaction was replaced. Check your wallet activity.')
-  if (includedReceipt.status === 'success') {
-    await verifiedReceipt(p, hash, includedReceipt)
-    if (p.action === 'swap') parseResult(p, includedReceipt)
-    onIncluded?.(includedReceipt)
-  }
+  if (included.receipt.status === 'success') onIncluded?.(included.receipt)
 
-  replacementReason = undefined
-  let receipt: TransactionReceipt
+  let confirmed: Awaited<ReturnType<typeof waitForVerifiedReceipt>>
   try {
-    receipt = await retryBlockNotFound(() =>
-      client.waitForTransactionReceipt({
-        hash,
-        confirmations: 2,
-        pollingInterval: 2200,
-        timeout: 100000,
-        onReplaced: ({ reason }) => {
-          replacementReason = reason
-        },
-      }),
-    )
+    confirmed = await waitForVerifiedReceipt(p, hash, 2, deadline)
   } catch (error) {
-    throw classifyReceiptFailure(error, replacementReason)
+    if (error instanceof ReceiptFailure) throw error
+    throw classifyReceiptFailure(error)
   }
-  if (replacementReason) throw classifyReceiptFailure(undefined, replacementReason)
-  if (!eq(receipt.transactionHash, hash))
-    throw new ReceiptFailure('replaced', 'The submitted transaction was replaced. Check your wallet activity.')
-  if (receipt.status !== 'success')
+  if (confirmed.receipt.status !== 'success')
     throw new ReceiptFailure('reverted', 'The transaction was mined but reverted. No token was launched.')
-  const block = await verifiedReceipt(p, hash, receipt)
+  const block = confirmed.block
+  requireThat(block, 'The successful receipt block was not verified.')
   let result: Result
   try {
-    result = parseResult(p, receipt)
+    result = parseResult(p, confirmed.receipt)
   } catch (error) {
     if (p.action !== 'launch') throw error
     result = {
@@ -640,8 +661,18 @@ export async function reconcile(
   result.token = result.token ?? p.token
   result.asset = p.asset
   result.curve = result.curve ?? p.curve
-  result.blockNumber = receipt.blockNumber
+  result.blockNumber = confirmed.receipt.blockNumber
   result.createdAt = Number(block.timestamp) * 1000
-  if (result.pin && p.action !== 'launch') await configAt(result.pin, receipt.blockNumber)
+  if (result.pin && p.action !== 'launch') {
+    try {
+      await retryConfirmationRead(
+        () => configAt(result.pin!, confirmed.receipt.blockNumber),
+        deadline,
+      )
+    } catch (error) {
+      if (error instanceof ReceiptFailure) throw error
+      throw classifyReceiptFailure(error)
+    }
+  }
   return result
 }
