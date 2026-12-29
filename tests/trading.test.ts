@@ -1,8 +1,15 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { zeroAddress, type PublicClient } from 'viem'
+import { ammConcentratedPoolV3Abi } from '@ammora-protocol/sdk'
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  encodeErrorResult,
+  zeroAddress,
+  type PublicClient,
+} from 'viem'
 import { client, weth, launch } from '../src/catalog'
-import { checkPool, preset, quote, type Market } from '../src/markets'
+import { checkPool, preset, previewQuote, quote, type Market } from '../src/markets'
 
 const curve = launch.factory,
   pool = launch.graduationAdapter,
@@ -72,4 +79,70 @@ test('reject missing pools, unknown models and unreviewed factories', async () =
   await assert.rejects(checkPool(zeroAddress, base, 0, 1n, rpc), /missing/)
   await assert.rejects(checkPool(pool, base, 9, 1n, rpc), /Unknown/)
   await assert.rejects(checkPool(pool, base, 0, 1n, rpc), /unsupported/)
+})
+
+test('a range-limited buy offers a verified amount without changing the order or allowing a partial trade', async (t) => {
+  const m = {
+    curve,
+    pool: { address: pool, mode: 0 },
+    state: { status: 3, baseToken: base, canonicalPool: pool },
+    entry: { config: { migrationMode: 0 } },
+    snap: { block: 5n, hash: '0x1234' },
+    symbol: 'TOM',
+    decimals: 9,
+  } as unknown as Market
+  const order = { curve, pool, side: 'buy' as const, amount: 2522144287870336617n, slippage: 100 }
+  const max = 201616161616161617n
+  const abi = ammConcentratedPoolV3Abi
+  const cause = new ContractFunctionRevertedError({
+    abi,
+    functionName: 'quoteExactIn',
+    data: encodeErrorResult({ abi, errorName: 'PriceRangeViolation' }),
+  })
+  let failure: Error = new BaseError('Quote reverted', { cause })
+  let left = order.amount - max
+  let partialReads = 0
+  t.mock.method(client, 'getBlock', async () => ({ hash: m.snap.hash }))
+  t.mock.method(
+    client,
+    'readContract',
+    async (req: { functionName: string; args?: unknown[]; blockNumber: bigint; address: string }) => {
+      assert.equal(req.address, pool)
+      assert.equal(req.blockNumber, m.snap.block)
+      switch (req.functionName) {
+        case 'isActive':
+          return true
+        case 'totalLiquidity':
+          return 1000n
+        case 'sqrtPrice':
+          return 1n << 64n
+        case 'collectFeeMode':
+          return 0
+        case 'quoteExactIn':
+          if (req.args?.[1] === order.amount) throw failure
+          assert.deepEqual(req.args, [weth, max])
+          return [300n, 2n, 10n]
+        case 'quoteExactInPartial':
+          partialReads++
+          assert.deepEqual(req.args, [weth, order.amount])
+          return [max, 300n, left, 2n, 10n]
+        default:
+          assert.fail(req.functionName)
+      }
+    },
+  )
+  assert.deepEqual(await previewQuote(m, order), { kind: 'limit', amountIn: max })
+  assert.equal(order.amount, 2522144287870336617n)
+  await assert.rejects(quote(m, order), /Quote reverted/)
+  const smaller = await previewQuote(m, { ...order, amount: max })
+  assert.equal(smaller.kind, 'quote')
+  assert.equal(smaller.out.q.amountIn, max)
+  assert.equal(smaller.out.minimum, 297n)
+  await assert.rejects(previewQuote(m, { ...order, side: 'sell' }), /Quote reverted/)
+  assert.equal(partialReads, 1)
+  left++
+  await assert.rejects(previewQuote(m, order), /No smaller buy/)
+  failure = new Error('RPC offline')
+  await assert.rejects(previewQuote(m, order), /RPC offline/)
+  assert.equal(partialReads, 2)
 })

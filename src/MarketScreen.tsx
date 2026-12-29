@@ -5,6 +5,7 @@ import {
   marketBalanceKey,
   preset,
   PoolVerificationError,
+  previewQuote,
   quote,
   recent,
   type Market,
@@ -36,6 +37,8 @@ function Ticket({
   const [error, warn] = useState(''),
     [busy, loading] = useState(false)
   const [result, show] = useState<{ out: Quote; t: Trade; block: bigint }>()
+  const [poolLimit, setPoolLimit] = useState<{ amount: bigint; hash: string; balance?: bigint }>()
+  const requestId = useRef(0)
   const sell = side === 'sell'
   const marketBalance = d.wallet
     ? d.marketBalances[marketBalanceKey(d.wallet.chain, d.wallet.account, m.state.baseToken)]
@@ -99,41 +102,58 @@ function Ticket({
       eq(d.settlement.curve, m.curve) &&
       ['swap', 'approve', 'reset'].includes(d.settlement.action)
     ) {
-      show(undefined)
-      warn('')
+      clear()
     }
   }, [d.settlement?.hash, d.settlement?.action, d.settlement?.curve, m.curve])
   useLayoutEffect(() => {
     setSelectedPercentage(undefined)
     input('')
     clear()
+    return () => {
+      requestId.current++
+    }
   }, [m.state.baseToken])
   function clear() {
+    requestId.current++
+    loading(false)
     show(undefined)
+    setPoolLimit(undefined)
     warn('')
   }
-  async function request() {
+  async function request(rawAmount?: bigint) {
+    clear()
+    const id = requestId.current
     try {
-      clear()
       loading(true)
       const t = {
         curve: m.curve,
         pool: m.pool?.address,
-        amount: units(amount, sell ? m.decimals : 18),
+        amount: rawAmount ?? units(amount, spendableDecimals),
         side,
         slippage: slip,
         minBlock: m.snap.block,
       }
       const next = await market(m.curve, undefined, m.snap.block)
+      if (id !== requestId.current) return
       update(next)
-      show({ out: await quote(next, t), t: { ...t, minBlock: next.snap.block }, block: next.snap.block })
+      const preview = await previewQuote(next, t)
+      if (id !== requestId.current) return
+      if (preview.kind === 'limit') {
+        setPoolLimit({ amount: preview.amountIn, hash: next.snap.hash, balance: spendableBalance })
+        return
+      }
+      show({ out: preview.out, t: { ...t, minBlock: next.snap.block }, block: next.snap.block })
     } catch (e) {
-      warn(message(e))
+      if (id === requestId.current) warn(message(e))
     } finally {
-      loading(false)
+      if (id === requestId.current) loading(false)
     }
   }
   const out = result?.out
+  const limit =
+    !sell && poolLimit?.hash === m.snap.hash && poolLimit.balance === spendableBalance
+      ? poolLimit.amount
+      : undefined
   return (
     <div className="stack trade-ticket">
       <div className="trade-header">
@@ -222,7 +242,8 @@ function Ticket({
                   onClick={() => {
                     input(tokenAmount(presetAmount, spendableDecimals))
                     setSelectedPercentage(value)
-                    clear()
+                    if (!sell && m.pool?.mode === 0 && value === 100) void request(presetAmount)
+                    else clear()
                   }}
                 >
                   {value}%
@@ -289,6 +310,29 @@ function Ticket({
               {error}
             </p>
           )}
+          {limit !== undefined && (
+            <>
+              <p className="note" role="status">
+                This pool can accept up to <strong>{tokenAmount(limit)} WETH</strong> for this buy.
+                {spendableBalance !== undefined &&
+                  spendableBalance < limit &&
+                  ' Choose a smaller amount within your balance.'}
+              </p>
+              {(spendableBalance === undefined || spendableBalance >= limit) && (
+                <button
+                  type="button"
+                  className="primary full"
+                  onClick={() => {
+                    input(tokenAmount(limit))
+                    setSelectedPercentage(undefined)
+                    void request(limit)
+                  }}
+                >
+                  Use max and get quote
+                </button>
+              )}
+            </>
+          )}
           {result && out && (
             <>
               <Rows
@@ -343,8 +387,12 @@ function Ticket({
               )}
             </>
           )}
-          <button className={(out ? 'minor' : 'primary') + ' full'} disabled={busy} onClick={request}>
-            {busy ? 'Reading market…' : out ? 'Refresh quote' : 'Get quote'}
+          <button
+            className={(out || limit !== undefined ? 'minor' : 'primary') + ' full'}
+            disabled={busy}
+            onClick={() => void request()}
+          >
+            {busy ? 'Reading market…' : out || limit !== undefined ? 'Refresh quote' : 'Get quote'}
           </button>
         </>
       )}

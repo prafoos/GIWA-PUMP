@@ -14,9 +14,9 @@ import {
   previewAmmoraLaunchFeeDistribution,
   type AmmoraV4ExactInputQuote,
 } from '@ammora-protocol/sdk'
-import { erc20Abi, zeroAddress, type Address, type Hex } from 'viem'
+import { BaseError, ContractFunctionRevertedError, erc20Abi, zeroAddress, type Address, type Hex } from 'viem'
 import { address, eq, requireThat, short, tokenAmount } from './core'
-import { client, core, launch, network, snapshot, weth, type Snapshot } from './catalog'
+import { checkBlock, client, core, launch, network, snapshot, weth, type Snapshot } from './catalog'
 import { hydrateLaunchRecord, mergeLaunchRecords, type LaunchRecord } from './launchHistory'
 
 const factory = { abi: ammoraLaunchFactoryV4Abi, address: launch.factory }
@@ -466,6 +466,43 @@ export async function quote(m: Market, t: Trade) {
   }
 }
 export type Quote = Awaited<ReturnType<typeof quote>>
+
+// UI only. Transaction planning continues to call quote() with the user's exact input.
+export async function previewQuote(m: Market, t: Trade) {
+  try {
+    return { kind: 'quote' as const, out: await quote(m, t) }
+  } catch (error) {
+    if (
+      t.side !== 'buy' ||
+      m.pool?.mode !== 0 ||
+      !(error instanceof BaseError) ||
+      !error.walk(
+        (cause) =>
+          cause instanceof ContractFunctionRevertedError && cause.data?.errorName === 'PriceRangeViolation',
+      )
+    )
+      throw error
+
+    // Inspect the range boundary without enabling partial execution or changing the order.
+    const target = { address: m.pool.address, abi: ammConcentratedPoolV3Abi, blockNumber: m.snap.block }
+    const [amountIn, amountOut, left, fee] = await client.readContract({
+      ...target,
+      functionName: 'quoteExactInPartial',
+      args: [weth, t.amount],
+    })
+    requireThat(
+      amountIn > 0n && amountOut > 0n && left > 0n && amountIn + left === t.amount && fee < amountIn,
+      'No smaller buy could be verified. Refresh the market or try a smaller amount.',
+    )
+    const [[output, cost]] = await Promise.all([
+      client.readContract({ ...target, functionName: 'quoteExactIn', args: [weth, amountIn] }),
+      checkBlock(m.snap),
+    ])
+    requireThat(output === amountOut && cost === fee, 'Pool quotes disagree. Refresh the market.')
+    return { kind: 'limit' as const, amountIn }
+  }
+}
+
 export function exactFill(out: Quote) {
   requireThat(
     out.fill.kind === 'full',
