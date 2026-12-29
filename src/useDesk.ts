@@ -245,6 +245,7 @@ export function useDesk() {
     if (!working.current) {
       close()
       setModal(which)
+      if (which === 'wrap') void refreshBalances()
     }
   }
   useEffect(() => {

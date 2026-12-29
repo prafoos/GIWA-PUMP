@@ -17,7 +17,7 @@ import { injected } from './wallet'
 import { TokenImage } from './TokenImage'
 import type { Desk } from './useDesk'
 import type { Row } from './plans'
-import { isHex } from 'viem'
+import { formatEther, isHex } from 'viem'
 
 export function Ext({ href, children }: { href: string; children: ReactNode }) {
   return (
@@ -271,7 +271,10 @@ function Wrap({ d }: { d: Desk }) {
       </h2>
       <p>Exchange test ETH for the same amount of WETH. Leave some ETH for gas.</p>
       <label>
-        ETH amount
+        <span className="split">
+          ETH amount
+          <small>Balance: {d.balances ? `${formatEther(d.balances.eth)} ETH` : '—'}</small>
+        </span>
         <input inputMode="decimal" value={amt} placeholder="0.00" onChange={(e) => change(e.target.value)} />
       </label>
       {err && <p className="error">{err}</p>}
