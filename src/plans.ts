@@ -56,7 +56,7 @@ import { confirmOnce, type Payload, type Wallet } from './wallet'
 export type Intent =
   | { kind: 'register'; bps: number }
   | { kind: 'launch'; pin: Pin; token: TokenInput }
-  | { kind: 'trade'; trade: Trade }
+  | { kind: 'trade'; trade: Trade; approvalFlow?: 'reset' | 'approved' | 'reset-approved' }
   | { kind: 'migrate'; curve: Address; minBlock?: bigint }
   | { kind: 'wrap'; amount: bigint }
 export type Row = [string, string]
@@ -93,6 +93,74 @@ export type Plan = Details & {
   l1: bigint
   operatorFee: bigint
   facts: string
+}
+
+export function continueAfterApproval(plan: Plan, minimumBlock?: bigint): Intent | undefined {
+  if ((plan.action !== 'approve' && plan.action !== 'reset') || plan.intent.kind !== 'trade')
+    return undefined
+  const approvalFlow =
+    plan.action === 'reset'
+      ? 'reset'
+      : plan.intent.approvalFlow === 'reset'
+        ? 'reset-approved'
+        : 'approved'
+  const minBlock =
+    minimumBlock !== undefined &&
+    (plan.intent.trade.minBlock === undefined || minimumBlock > plan.intent.trade.minBlock)
+      ? minimumBlock
+      : plan.intent.trade.minBlock
+  return {
+    ...plan.intent,
+    trade: { ...plan.intent.trade, minBlock },
+    approvalFlow,
+  }
+}
+
+export function validateApprovalContinuation(source: Plan, next: Plan) {
+  requireThat(
+    (source.action === 'approve' || source.action === 'reset') &&
+      source.intent.kind === 'trade' &&
+      next.intent.kind === 'trade',
+    'Approval continuation does not match a trade.',
+  )
+  const original = source.intent.trade
+  const refreshed = next.intent.trade
+  requireThat(
+    eq(original.curve, refreshed.curve) &&
+      (original.pool || '').toLowerCase() === (refreshed.pool || '').toLowerCase() &&
+      original.side === refreshed.side &&
+      original.amount === refreshed.amount &&
+      original.slippage === refreshed.slippage &&
+      eq(source.account, next.account) &&
+      source.token &&
+      next.token &&
+      eq(source.token, next.token) &&
+      source.curve &&
+      next.curve &&
+      eq(source.curve, next.curve) &&
+      source.asset &&
+      next.asset &&
+      eq(source.asset, next.asset) &&
+      source.spender &&
+      next.spender &&
+      eq(source.spender, next.spender),
+    'Wallet, token, spender, or trade terms changed after approval. Review the trade again.',
+  )
+  const expectedAction = source.action === 'reset' ? 'approve' : 'swap'
+  requireThat(
+    next.action === expectedAction,
+    'The confirmed allowance is not ready for the next trade step. No trade was sent.',
+  )
+  const expectedFlow =
+    source.action === 'reset'
+      ? 'reset'
+      : source.intent.approvalFlow === 'reset'
+        ? 'reset-approved'
+        : 'approved'
+  requireThat(
+    next.intent.approvalFlow === expectedFlow,
+    'The approval sequence changed. Review the trade again.',
+  )
 }
 const wrapAbi = parseAbi(['function deposit() payable', 'event Deposit(address indexed dst,uint256 wad)'])
 function policyRows(c: AmmoraV4Config): Row[] {
@@ -235,9 +303,10 @@ async function details(account: Address, intent: Intent, s: Snapshot, deadline: 
   const { q, minimum, tokenIn, fees, inUnit, outUnit, sell } = out
   const spender = m.pool?.address ?? curve
   const [balance, permitted] = await Promise.all([
-    assetBalance(tokenIn, account),
-    allowance(tokenIn, account, spender),
+    assetBalance(tokenIn, account, m.snap.block),
+    allowance(tokenIn, account, spender, m.snap.block),
   ])
+  await checkBlock(m.snap)
   const cost = (n: bigint) => tokenAmount(n, out.feeDecimals) + ' ' + out.feeUnit
   const spent = (n: bigint) => tokenAmount(n, out.inDecimals) + ' ' + inUnit
   const received = (n: bigint) => tokenAmount(n, out.outDecimals) + ' ' + outUnit
@@ -269,23 +338,34 @@ async function details(account: Address, intent: Intent, s: Snapshot, deadline: 
     const reset = permitted > 0n,
       amount = reset ? 0n : t.amount
     const data = encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [spender, amount] })
+    const resetFlow = intent.approvalFlow === 'reset'
+    const step = reset ? 'Step 1 of 3' : resetFlow ? 'Step 2 of 3' : 'Step 1 of 2'
     return {
       action: reset ? 'reset' : 'approve',
-      title: reset ? 'Clear old allowance' : 'Approve exact amount',
+      title: reset
+        ? `Reset ${inUnit} allowance — Step 1 of 3`
+        : `Approve ${inUnit} — ${step}`,
       curve,
       token: state.baseToken,
       asset: tokenIn,
       spender,
       tx: { to: tokenIn, data, value: 0n },
       rows: [
-        ['This signature', reset ? 'Reset allowance to zero' : 'Set allowance to ' + spent(amount)],
+        [
+          'This signature',
+          reset
+            ? `Reset the existing ${inUnit} allowance to zero. No tokens will be ${sell ? 'sold' : 'bought'} yet.`
+            : `Allow ${spender} to spend exactly ${spent(amount)}. No tokens will be ${sell ? 'sold' : 'bought'} yet.`,
+        ],
         ['Spender', spender],
         ['Approval fee', 'Network fee only'],
         [
           'Next',
           reset
-            ? 'Preview approval again, then review the trade.'
-            : 'Trade is separate. Refresh the quote after approval.',
+            ? 'After confirmation, exact approval is prepared as Step 2 of 3.'
+            : resetFlow
+              ? 'After confirmation, a fresh quote and trade preview are prepared as Step 3 of 3.'
+              : 'After confirmation, a fresh trade quote is prepared. Confirm the trade separately.',
         ],
         ...rows,
       ],
@@ -318,7 +398,14 @@ async function details(account: Address, intent: Intent, s: Snapshot, deadline: 
     },
     poolMode: m.pool?.mode,
     tx: { to: spender, data, value: 0n },
-    title: (sell ? 'Sell ' : 'Buy ') + m.symbol,
+    title:
+      (sell ? 'Sell ' : 'Buy ') +
+      m.symbol +
+      (intent.approvalFlow === 'approved'
+        ? ' — Step 2 of 2'
+        : intent.approvalFlow === 'reset-approved'
+          ? ' — Step 3 of 3'
+          : ''),
     rows: [
       ...rows,
       ['Expires on-chain', new Date(Number(deadline) * 1000).toISOString()],
@@ -603,7 +690,7 @@ export function parseResult(p: Plan, r: TransactionReceipt): Result {
               ? 'Allowance cleared'
               : 'Approval confirmed',
         hash,
-        rows: [['Next', 'Refresh balances and get a new quote. No trade has been sent.']],
+        rows: [['Next', 'Refresh balances and prepare a fresh quote. No trade has been sent.']],
       }
   }
 }

@@ -3,6 +3,7 @@ import { ChartNoAxesCombined, Coins, GraduationCap, RefreshCw, Search, ShieldChe
 import {
   market,
   marketBalanceKey,
+  allowance,
   preset,
   PoolVerificationError,
   previewQuote,
@@ -18,6 +19,7 @@ import { explorer, weth } from './catalog'
 import { Ext, Rows, WalletButton } from './Dialogs'
 import { TokenImage } from './TokenImage'
 import type { Desk } from './useDesk'
+import type { Address } from 'viem'
 
 function Ticket({
   d,
@@ -36,7 +38,17 @@ function Ticket({
   const [selectedPercentage, setSelectedPercentage] = useState<number>()
   const [error, warn] = useState(''),
     [busy, loading] = useState(false)
-  const [result, show] = useState<{ out: Quote; t: Trade; block: bigint; hash: string; balance?: bigint }>()
+  const [result, show] = useState<{
+    out: Quote
+    t: Trade
+    block: bigint
+    hash: string
+    balance?: bigint
+    account?: Address
+    approvalAsset: Address
+    spender: Address
+    permitted?: bigint
+  }>()
   const [poolLimit, setPoolLimit] = useState<{ amount: bigint; hash: string; balance?: bigint }>()
   const [expired, setExpired] = useState(false)
   useEffect(() => {
@@ -149,7 +161,25 @@ function Ticket({
         setPoolLimit({ amount: preview.amountIn, hash: next.snap.hash, balance: spendableBalance })
         return
       }
-      show({ out: preview.out, t: { ...t, minBlock: next.snap.block }, block: next.snap.block, hash: next.snap.hash, balance: spendableBalance })
+      const approvalAsset = preview.out.tokenIn
+      const spender = next.pool?.address ?? next.curve
+      const account = d.ready ? d.wallet?.account : undefined
+      const permitted =
+        account === undefined
+          ? undefined
+          : await allowance(approvalAsset, account, spender, next.snap.block)
+      if (id !== requestId.current) return
+      show({
+        out: preview.out,
+        t: { ...t, minBlock: next.snap.block },
+        block: next.snap.block,
+        hash: next.snap.hash,
+        balance: spendableBalance,
+        account,
+        approvalAsset,
+        spender,
+        permitted,
+      })
     } catch (e) {
       if (id === requestId.current) warn(message(e))
     } finally {
@@ -157,11 +187,46 @@ function Ticket({
     }
   }
   const preview = result ?? poolLimit
-  const stale = preview && (expired || preview.hash !== m.snap.hash || preview.balance !== spendableBalance)
+  const currentInputAsset = sell ? m.state.baseToken : weth
+  const currentSpender = m.pool?.address ?? m.curve
+  const resultScopeChanged =
+    !!result &&
+    (result.t.side !== side ||
+      !eq(result.t.curve, m.curve) ||
+      (result.t.pool || '').toLowerCase() !== (m.pool?.address || '').toLowerCase() ||
+      !d.wallet ||
+      !result.account ||
+      !eq(result.account, d.wallet.account) ||
+      !eq(result.approvalAsset, currentInputAsset) ||
+      !eq(result.spender, currentSpender))
+  const stale =
+    preview &&
+    (expired ||
+      preview.hash !== m.snap.hash ||
+      preview.balance !== spendableBalance ||
+      resultScopeChanged)
   const out = stale ? undefined : result?.out
   const limit = !sell && !stale ? poolLimit?.amount : undefined
   const remaining = out?.fill.kind === 'graduation-boundary' ? out.q.amountIn : undefined
   const reviewable = out && remaining === undefined
+  const actionLabel =
+    busy
+      ? 'Getting quote...'
+      : d.busy && d.modal === 'busy'
+        ? d.busy
+        : stale
+          ? 'Refresh quote'
+          : limit !== undefined
+            ? 'Use max and get quote'
+            : remaining !== undefined
+              ? 'Use remaining amount'
+              : reviewable && result && result.permitted !== undefined
+                ? result.permitted === result.t.amount
+                  ? `${sell ? 'Sell' : 'Buy'} ${m.symbol}`
+                  : result.permitted > 0n
+                    ? `Reset ${sell ? m.symbol : 'WETH'} allowance (Step 1 of 3)`
+                    : `Approve ${sell ? m.symbol : 'WETH'} (Step 1 of 2)`
+                : 'Get quote'
 
   function act() {
     if (busy) return
@@ -384,10 +449,15 @@ function Ticket({
             <button
               type="button"
               className="primary full"
-              disabled={busy || (limit !== undefined && spendableBalance !== undefined && spendableBalance < limit)}
+              disabled={
+                busy ||
+                !!d.busy ||
+                d.waiting ||
+                (limit !== undefined && spendableBalance !== undefined && spendableBalance < limit)
+              }
               onClick={act}
             >
-              {busy ? 'Getting quote...' : stale ? 'Refresh quote' : limit !== undefined ? 'Use max and get quote' : remaining !== undefined ? 'Use remaining amount' : reviewable ? 'Review ' + side : 'Get quote'}
+              {actionLabel}
             </button>
           )}
         </>

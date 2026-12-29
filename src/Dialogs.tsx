@@ -312,6 +312,14 @@ function Review({ d }: { d: Desk }) {
     ['Native value', eth(p.tx.value)],
     ...transactionRows,
   ] as [string, string][]
+  const confirmationLabel =
+    p.action === 'reset'
+      ? 'Confirm reset in Wallet'
+      : p.action === 'approve'
+        ? `Confirm ${p.intent.kind === 'trade' && p.intent.trade.side === 'sell' ? 'sell' : 'buy'} approval in Wallet`
+        : p.action === 'swap' && p.intent.kind === 'trade'
+          ? `Confirm ${p.intent.trade.side === 'sell' ? 'Sell' : 'Buy'} in Wallet`
+          : 'Confirm in Wallet'
   const rightRows = [
     ['Estimated network fee', eth(p.gasCost)],
     ['L1 data fee', eth(p.l1)],
@@ -374,7 +382,7 @@ function Review({ d }: { d: Desk }) {
           </button>
           {seconds > 0 ? (
             <button className="primary" type="button" onClick={d.confirm}>
-              <Check /> Confirm in Wallet · {seconds}s
+              <Check /> {confirmationLabel} · {seconds}s
             </button>
           ) : (
             <button className="primary" type="button" onClick={() => d.review(p.intent)}>
@@ -549,7 +557,8 @@ export function Dialogs({
             <h3>Trade</h3>
             <p>
               Choose a recent launch or enter a token or curve address. Use WETH for buys and the launched
-              token for sells. Wrap ETH from the wallet menu. Each approval and swap needs a new preview.
+              token for sells. Wrap ETH from the wallet menu. After approval, the app prepares a fresh trade
+              preview; confirm the trade separately in your wallet.
             </p>
             <h3>Graduation</h3>
             <p>

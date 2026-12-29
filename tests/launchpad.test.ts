@@ -44,9 +44,11 @@ import {
 } from '../src/markets'
 import {
   classifyReceiptFailure,
+  continueAfterApproval,
   parseResult,
   ReceiptFailure,
   retryConfirmationRead,
+  validateApprovalContinuation,
   type Plan,
 } from '../src/plans'
 import { confirmOnce, sameReview, type Reviewed, type Wallet } from '../src/wallet'
@@ -559,6 +561,65 @@ test('receipt failures distinguish pending, revert, replacement, cancellation, a
   assert.equal(classifyReceiptFailure(new Error('replacement'), 'replaced').kind, 'replaced')
   assert.equal(classifyReceiptFailure(new Error('replacement'), 'cancelled').kind, 'cancelled')
   assert.equal(classifyReceiptFailure(new Error('fetch failed')).kind, 'rpc')
+})
+
+test('approval continuation prepares fresh trade steps without changing the reviewed intent', () => {
+  const original: Plan['intent'] = {
+    kind: 'trade',
+    trade: { curve: curveAddress, side: 'buy', amount: 25n, slippage: 75, minBlock: 90n },
+  }
+  const makePlan = (action: Plan['action'], intent: Plan['intent']): Plan => ({
+    action,
+    tx: { to: action === 'swap' ? curveAddress : weth, data: '0x', value: 0n },
+    title: 'Mock transaction',
+    rows: [],
+    account: caller,
+    intent,
+    deadline: 1000n,
+    snap: { block: 100n, hash, time: 100n },
+    expires: Date.now() + 30_000,
+    gasCost: 0n,
+    gas: 0n,
+    l1: 0n,
+    operatorFee: 0n,
+    facts: '',
+    curve: curveAddress,
+    token: launchToken,
+    asset: weth,
+    spender: curveAddress,
+  })
+
+  const approval = makePlan('approve', original)
+  const approvedIntent = continueAfterApproval(approval, 105n)
+  assert.equal(approvedIntent?.kind, 'trade')
+  if (!approvedIntent || approvedIntent.kind !== 'trade') throw new Error('Expected trade continuation')
+  assert.equal(approvedIntent.approvalFlow, 'approved')
+  assert.equal(approvedIntent.trade.minBlock, 105n)
+  validateApprovalContinuation(approval, makePlan('swap', approvedIntent))
+  assert.throws(() =>
+    validateApprovalContinuation(
+      approval,
+      makePlan('swap', {
+        ...approvedIntent,
+        trade: { ...approvedIntent.trade, amount: approvedIntent.trade.amount + 1n },
+      }),
+    ),
+  )
+
+  const reset = makePlan('reset', original)
+  const resetIntent = continueAfterApproval(reset, 110n)
+  assert.equal(resetIntent?.kind, 'trade')
+  if (!resetIntent || resetIntent.kind !== 'trade') throw new Error('Expected reset continuation')
+  assert.equal(resetIntent.approvalFlow, 'reset')
+  assert.equal(resetIntent.trade.minBlock, 110n)
+  const exactApproval = makePlan('approve', resetIntent)
+  validateApprovalContinuation(reset, exactApproval)
+  const finalIntent = continueAfterApproval(exactApproval, 115n)
+  assert.equal(finalIntent?.kind, 'trade')
+  if (!finalIntent || finalIntent.kind !== 'trade') throw new Error('Expected final trade continuation')
+  assert.equal(finalIntent.approvalFlow, 'reset-approved')
+  assert.equal(finalIntent.trade.minBlock, 115n)
+  validateApprovalContinuation(exactApproval, makePlan('swap', finalIntent))
 })
 
 test('confirmation polling retries transient RPC failures every three seconds and stays pending at deadline', async () => {

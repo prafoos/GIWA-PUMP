@@ -19,6 +19,8 @@ import {
   submit,
   reconcile,
   ReceiptFailure,
+  continueAfterApproval,
+  validateApprovalContinuation,
   type Plan,
   type Intent,
   type Result,
@@ -52,6 +54,7 @@ type PendingConfirmation = {
   error?: string
   terminal?: boolean
 }
+type ApprovalContinuation = { hash: Hex; source: Plan; intent: Intent }
 const allowlist: string = import.meta.env.VITE_APPROVED_CONFIGS?.trim() || ''
 const localKey = 'giwa-pump.v1.91342.operator'
 function cached(key: string) {
@@ -84,6 +87,8 @@ export function useDesk() {
   const [pendingConfirmations, setPendingConfirmations] = useState<PendingConfirmation[]>([])
   const pendingPlans = useRef(new Map<string, Plan>())
   const pendingChecks = useRef(new Set<string>())
+  const [approvalContinuations, setApprovalContinuations] = useState<ApprovalContinuation[]>([])
+  const queuedContinuations = useRef(new Set<string>())
   const successToastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   useEffect(
     () => () => {
@@ -490,9 +495,19 @@ export function useDesk() {
       if (current === epoch.current) setBusy('')
     }
   }
-  async function review(intent: Intent) {
-    if (!wallet || !ready) {
-      show('wallet')
+  async function review(intent: Intent, sourceApproval?: Plan) {
+    const activeWallet = walletRef.current
+    if (
+      !activeWallet ||
+      activeWallet.chain !== network.id ||
+      (sourceApproval && !eq(activeWallet.account, sourceApproval.account))
+    ) {
+      if (sourceApproval) {
+        setError('Wallet or network changed after approval. Automatic trade preparation stopped.')
+        setModal('problem')
+      } else {
+        show('wallet')
+      }
       return
     }
     const current = ++epoch.current
@@ -500,7 +515,11 @@ export function useDesk() {
     setHash(undefined)
     setPlan(undefined)
     setModal('busy')
-    setBusy('Verifying contracts and simulating…')
+    setBusy(
+      intent.kind === 'trade'
+        ? `Preparing ${intent.trade.side === 'buy' ? 'Buy' : 'Sell'}...`
+        : 'Verifying contracts and simulating…',
+    )
     try {
       if (intent.kind === 'register')
         requireThat(
@@ -516,8 +535,16 @@ export function useDesk() {
           'Choose an approved launch preset first.',
         )
       }
-      const next = await prepare(wallet.account, intent)
+      const next = await prepare(activeWallet.account, intent)
       if (current === epoch.current) {
+        const latestWallet = walletRef.current
+        requireThat(
+          latestWallet &&
+            latestWallet.chain === network.id &&
+            eq(latestWallet.account, activeWallet.account),
+          'Wallet or network changed while preparing this trade.',
+        )
+        if (sourceApproval) validateApprovalContinuation(sourceApproval, next)
         setPlan(next)
         setModal('review')
       }
@@ -530,6 +557,23 @@ export function useDesk() {
       if (current === epoch.current) setBusy('')
     }
   }
+  function scheduleApprovalContinuation(source: Plan, hash: Hex, minimumBlock?: bigint) {
+    const intent = continueAfterApproval(source, minimumBlock)
+    if (!intent) return
+    const key = hash.toLowerCase()
+    if (queuedContinuations.current.has(key)) return
+    queuedContinuations.current.add(key)
+    setApprovalContinuations((current) => [...current, { hash, source, intent }])
+  }
+  useEffect(() => {
+    if (modal || waiting || working.current || approvalContinuations.length === 0) return
+    const next = approvalContinuations[0]
+    queuedContinuations.current.delete(next.hash.toLowerCase())
+    setApprovalContinuations((current) =>
+      current.filter((item) => item.hash.toLowerCase() !== next.hash.toLowerCase()),
+    )
+    void review(next.intent, next.source)
+  }, [approvalContinuations, modal, waiting])
   function refreshAfterIncluded(
     submittedPlan: Plan,
     submittedAccount: Address,
@@ -710,6 +754,8 @@ export function useDesk() {
         refreshAfterIncluded(submittedPlan, submittedAccount, includedReceipt)
       })
       completeConfirmed(done, submittedPlan, submittedAccount, submitted, true)
+      if (submittedPlan.action === 'approve' || submittedPlan.action === 'reset')
+        scheduleApprovalContinuation(submittedPlan, submitted, done.blockNumber)
     } catch (e) {
       const activeWallet = walletRef.current
       if (submitted && activeWallet && eq(activeWallet.account, submittedAccount)) {
@@ -761,6 +807,8 @@ export function useDesk() {
       pendingPlans.current.delete(key)
       setPendingConfirmations((current) => current.filter((item) => item.hash.toLowerCase() !== key))
       completeConfirmed(done, pendingPlan, pendingPlan.account, raw, false)
+      if (pendingPlan.action === 'approve' || pendingPlan.action === 'reset')
+        scheduleApprovalContinuation(pendingPlan, raw, done.blockNumber)
     } catch (error) {
       const terminal =
         error instanceof ReceiptFailure &&
