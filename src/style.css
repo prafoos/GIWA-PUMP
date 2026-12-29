@@ -1912,9 +1912,6 @@ code {
   .stack {
     gap: clamp(6px, 1dvh, 10px);
   }
-  .trade-ticket > button.full:last-child {
-    margin-top: auto;
-  }
   .market-refresh-note {
     padding: 6px 9px;
     font-size: 0.72rem;

@@ -36,8 +36,14 @@ function Ticket({
   const [selectedPercentage, setSelectedPercentage] = useState<number>()
   const [error, warn] = useState(''),
     [busy, loading] = useState(false)
-  const [result, show] = useState<{ out: Quote; t: Trade; block: bigint }>()
+  const [result, show] = useState<{ out: Quote; t: Trade; block: bigint; hash: string; balance?: bigint }>()
   const [poolLimit, setPoolLimit] = useState<{ amount: bigint; hash: string; balance?: bigint }>()
+  const [expired, setExpired] = useState(false)
+  useEffect(() => {
+    if (!result && !poolLimit) return
+    const timer = window.setTimeout(() => setExpired(true), 30_000)
+    return () => window.clearTimeout(timer)
+  }, [result, poolLimit])
   const requestId = useRef(0)
   const sell = side === 'sell'
   const marketBalance = d.wallet
@@ -116,6 +122,7 @@ function Ticket({
   function clear() {
     requestId.current++
     loading(false)
+    setExpired(false)
     show(undefined)
     setPoolLimit(undefined)
     warn('')
@@ -142,18 +149,34 @@ function Ticket({
         setPoolLimit({ amount: preview.amountIn, hash: next.snap.hash, balance: spendableBalance })
         return
       }
-      show({ out: preview.out, t: { ...t, minBlock: next.snap.block }, block: next.snap.block })
+      show({ out: preview.out, t: { ...t, minBlock: next.snap.block }, block: next.snap.block, hash: next.snap.hash, balance: spendableBalance })
     } catch (e) {
       if (id === requestId.current) warn(message(e))
     } finally {
       if (id === requestId.current) loading(false)
     }
   }
-  const out = result?.out
-  const limit =
-    !sell && poolLimit?.hash === m.snap.hash && poolLimit.balance === spendableBalance
-      ? poolLimit.amount
-      : undefined
+  const preview = result ?? poolLimit
+  const stale = preview && (expired || preview.hash !== m.snap.hash || preview.balance !== spendableBalance)
+  const out = stale ? undefined : result?.out
+  const limit = !sell && !stale ? poolLimit?.amount : undefined
+  const remaining = out?.fill.kind === 'graduation-boundary' ? out.q.amountIn : undefined
+  const reviewable = out && remaining === undefined
+
+  function act() {
+    if (busy) return
+    if (limit !== undefined || remaining !== undefined) {
+      const value = limit ?? remaining!
+      input(tokenAmount(value, spendableDecimals))
+      setSelectedPercentage(undefined)
+      if (limit !== undefined) void request(limit)
+      else clear()
+    } else if (reviewable && result && d.ready) {
+      d.review({ kind: 'trade', trade: result.t })
+    } else {
+      void request()
+    }
+  }
   return (
     <div className="stack trade-ticket">
       <div className="trade-header">
@@ -318,19 +341,6 @@ function Ticket({
                   spendableBalance < limit &&
                   ' Choose a smaller amount within your balance.'}
               </p>
-              {(spendableBalance === undefined || spendableBalance >= limit) && (
-                <button
-                  type="button"
-                  className="primary full"
-                  onClick={() => {
-                    input(tokenAmount(limit))
-                    setSelectedPercentage(undefined)
-                    void request(limit)
-                  }}
-                >
-                  Use max and get quote
-                </button>
-              )}
             </>
           )}
           {result && out && (
@@ -361,39 +371,25 @@ function Ticket({
                   ['Quote block', String(result.block)],
                 ]}
               />
-              {out.fill.kind === 'graduation-boundary' ? (
-                <>
-                  <p className="note">
-                    Only {tokenAmount(out.q.amountIn, out.inDecimals)} {out.inUnit} can fill. Reduce the order
-                    before approving.
-                  </p>
-                  <button
-                    className="minor full"
-                    onClick={() => {
-                      input(tokenAmount(out.q.amountIn, out.inDecimals))
-                      setSelectedPercentage(undefined)
-                      clear()
-                    }}
-                  >
-                    Use remaining amount
-                  </button>
-                </>
-              ) : d.ready ? (
-                <button className="primary full" onClick={() => d.review({ kind: 'trade', trade: result.t })}>
-                  Review {side}
-                </button>
-              ) : (
-                <WalletButton d={d} />
+              {remaining !== undefined && (
+                <p className="note">
+                  Only {tokenAmount(remaining, out.inDecimals)} {out.inUnit} can fill. Reduce the order before approving.
+                </p>
               )}
             </>
           )}
-          <button
-            className={(out || limit !== undefined ? 'minor' : 'primary') + ' full'}
-            disabled={busy}
-            onClick={() => void request()}
-          >
-            {busy ? 'Reading market…' : out || limit !== undefined ? 'Refresh quote' : 'Get quote'}
-          </button>
+          {reviewable && !d.ready ? (
+            <WalletButton d={d} />
+          ) : (
+            <button
+              type="button"
+              className="primary full"
+              disabled={busy || (limit !== undefined && spendableBalance !== undefined && spendableBalance < limit)}
+              onClick={act}
+            >
+              {busy ? 'Getting quote...' : stale ? 'Refresh quote' : limit !== undefined ? 'Use max and get quote' : remaining !== undefined ? 'Use remaining amount' : reviewable ? 'Review ' + side : 'Get quote'}
+            </button>
+          )}
         </>
       )}
     </div>
