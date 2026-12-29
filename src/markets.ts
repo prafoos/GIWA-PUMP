@@ -2,6 +2,11 @@ import {
   AMMORA_FEE_POLICY_VERSION,
   AmmoraV4LaunchCurveClient,
   ammConcentratedPoolV3Abi,
+  ammCompoundingPoolV3Abi,
+  resolveDammV2PoolProvenance,
+  giwaSepoliaAutoRoutePoolProfiles,
+  createAmmoraDeploymentSource,
+  giwaSepoliaAutoRouteDeployment,
   ammoraLaunchFactoryV4Abi,
   classifyAmmoraV4ExactInputFill,
   getAmmoraV4ConfigAtBlock,
@@ -139,7 +144,7 @@ const rpcBalanceReader: BalanceReader = {
   blockNumber: () => client.getBlockNumber(),
   blockHash: async (blockNumber) => {
     const block = await client.getBlock({ blockNumber })
-    return block.number === blockNumber ? block.hash ?? undefined : undefined
+    return block.number === blockNumber ? (block.hash ?? undefined) : undefined
   },
   nativeBalance: (account, blockNumber) => client.getBalance({ address: account, blockNumber }),
   assetBalance,
@@ -156,10 +161,7 @@ export async function readVerifiedBalances(
     Boolean(scope.inputAsset) === Boolean(scope.spender),
     'Balance allowance reads require both the input asset and spender.',
   )
-  requireThat(
-    (await reader.chainId()) === network.id,
-    'Balance RPC returned the wrong network.',
-  )
+  requireThat((await reader.chainId()) === network.id, 'Balance RPC returned the wrong network.')
   const waits = [200, 400]
   let lastError: unknown
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -172,7 +174,9 @@ export async function readVerifiedBalances(
       const [native, wethBalance, token, permitted] = await Promise.all([
         reader.nativeBalance(scope.account, blockNumber),
         reader.assetBalance(weth, scope.account, blockNumber),
-        scope.token ? reader.assetBalance(scope.token, scope.account, blockNumber) : Promise.resolve(undefined),
+        scope.token
+          ? reader.assetBalance(scope.token, scope.account, blockNumber)
+          : Promise.resolve(undefined),
         scope.inputAsset && scope.spender
           ? reader.allowance(scope.inputAsset, scope.account, scope.spender, blockNumber)
           : Promise.resolve(undefined),
@@ -235,8 +239,7 @@ export async function recent(additional: LaunchRecord[] = []) {
           })),
       )
     } catch (e) {
-      if (/429|rate limit|too many/i.test(String(e)))
-        await new Promise((resolve) => setTimeout(resolve, 900))
+      if (/429|rate limit|too many/i.test(String(e))) await new Promise((resolve) => setTimeout(resolve, 900))
     }
   }
   const newest = mergeLaunchRecords([...records, ...additional]).slice(0, 12)
@@ -274,27 +277,48 @@ async function launchMetadataUri(token: Address, blockNumber: bigint) {
       fromBlock: 0n,
       toBlock: blockNumber,
     })
-    const launchEvent = [...events].reverse().find(
-      (event) => event.args.protocolVersion === 4 && eq(event.args.token, token),
-    )
+    const launchEvent = [...events]
+      .reverse()
+      .find((event) => event.args.protocolVersion === 4 && eq(event.args.token, token))
     return launchEvent?.args.metadataURI
   } catch {
     return undefined
   }
 }
 
-async function checkPool(pool: Address, base: Address, mode: number, blockNumber: bigint) {
+export class PoolVerificationError extends Error {}
+export async function checkPool(
+  pool: Address,
+  base: Address,
+  mode: number,
+  blockNumber: bigint,
+  rpc = client,
+) {
+  requireThat(mode === 0 || mode === 1, 'Unknown pool model.')
   requireThat(!eq(pool, zeroAddress), 'Graduated pool address is missing.')
-  const arg = { address: pool, abi: ammConcentratedPoolV3Abi, blockNumber }
-  const [f, t, q] = await Promise.all([
-    client.readContract({ ...arg, functionName: 'factory' }),
-    client.readContract({ ...arg, functionName: 'baseToken' }),
-    client.readContract({ ...arg, functionName: 'quoteToken' }),
+  const kind = mode === 0 ? 'concentrated' : 'compounding'
+  const arg = {
+    address: pool,
+    abi: mode === 0 ? ammConcentratedPoolV3Abi : ammCompoundingPoolV3Abi,
+    blockNumber,
+  }
+  const [proof, t, q] = await Promise.all([
+    resolveDammV2PoolProvenance(rpc, pool, kind, {
+      blockNumber,
+      profiles: giwaSepoliaAutoRoutePoolProfiles,
+      deploymentSource: createAmmoraDeploymentSource([giwaSepoliaAutoRouteDeployment]),
+    }),
+    rpc.readContract({ ...arg, functionName: 'baseToken' }),
+    rpc.readContract({ ...arg, functionName: 'quoteToken' }),
   ])
   requireThat(
-    eq(f, mode === 0 ? launch.concentratedFactory : launch.compoundingFactory) && eq(t, base) && eq(q, weth),
+    proof.profile.executionEnabled &&
+      eq(proof.factory, mode === 0 ? launch.concentratedFactory : launch.compoundingFactory) &&
+      eq(t, base) &&
+      eq(q, weth),
     'Graduation pool does not match this market.',
   )
+  return { address: pool, mode }
 }
 
 export async function market(input: string, s?: Snapshot, atLeastBlock?: bigint) {
@@ -351,8 +375,14 @@ export async function market(input: string, s?: Snapshot, atLeastBlock?: bigint)
       entry.config.migrationQuoteThreshold === state.migrationQuoteThreshold,
     'Curve and registry configuration differ.',
   )
-  if (state.status === 3) await checkPool(state.canonicalPool, base, entry.config.migrationMode, blockNumber)
+  const pool =
+    state.status === 3
+      ? await checkPool(state.canonicalPool, base, entry.config.migrationMode, blockNumber).catch((cause) => {
+          throw new PoolVerificationError('Canonical pool verification failed. Trading disabled.', { cause })
+        })
+      : undefined
   return {
+    pool,
     sdk,
     curve,
     state,
@@ -366,7 +396,14 @@ export async function market(input: string, s?: Snapshot, atLeastBlock?: bigint)
 }
 export type Market = Awaited<ReturnType<typeof market>>
 export type Side = 'buy' | 'sell'
-export type Trade = { curve: Address; side: Side; amount: bigint; slippage: number; minBlock?: bigint }
+export type Trade = {
+  pool?: Address
+  curve: Address
+  side: Side
+  amount: bigint
+  slippage: number
+  minBlock?: bigint
+}
 export function fillGuard(q: AmmoraV4ExactInputQuote, sell: boolean, slippage: number) {
   requireThat(Number.isInteger(slippage) && slippage >= 0 && slippage <= 500, 'Choose 0–5% slippage.')
   const fill = classifyAmmoraV4ExactInputFill(q, sell)
@@ -381,6 +418,19 @@ export function fillGuard(q: AmmoraV4ExactInputQuote, sell: boolean, slippage: n
 export async function quote(m: Market, t: Trade) {
   const { state, entry, curve, snap, sdk } = m,
     sell = t.side === 'sell'
+  requireThat(
+    eq(t.curve, curve) && t.amount > 0n && t.pool === m.pool?.address,
+    'Market changed. Get a new quote.',
+  )
+  if (m.pool) {
+    requireThat(
+      state.status === 3 &&
+        eq(state.canonicalPool, m.pool.address) &&
+        entry.config.migrationMode === m.pool.mode,
+      'Unverified pool.',
+    )
+    return poolQuote(m, m.pool, t)
+  }
   requireThat(
     eq(t.curve, curve) && state.status === 1 && entry.enabled,
     'This curve is not active or its Config is disabled.',
@@ -400,6 +450,7 @@ export async function quote(m: Market, t: Trade) {
   const baseFee = !sell && entry.config.collectFeeMode === 1
   const fees = previewAmmoraLaunchFeeDistribution(q.fee, entry.config.creatorShareOfNonProtocolBps, false)
   return {
+    impact: undefined,
     q,
     fill,
     minimum,
@@ -424,4 +475,69 @@ export function exactFill(out: Quote) {
       out.inUnit +
       ' first.',
   )
+}
+
+export function preset(balance: bigint | undefined, percent: number, capacity?: bigint) {
+  if (balance === undefined) return 0n
+  return ((capacity !== undefined && capacity < balance ? capacity : balance) * BigInt(percent)) / 100n
+}
+
+async function poolQuote(m: Market, pool: NonNullable<Market['pool']>, t: Trade) {
+  const sell = t.side === 'sell',
+    tokenIn = sell ? m.state.baseToken : weth
+  const target = { address: pool.address, blockNumber: m.snap.block }
+  const common = { ...target, abi: pool.mode === 0 ? ammConcentratedPoolV3Abi : ammCompoundingPoolV3Abi }
+  const [active, price, liquidity] = await Promise.all([
+    client.readContract({ ...common, functionName: 'isActive' }),
+    client.readContract({ ...common, functionName: 'sqrtPrice' }),
+    client.readContract({ ...common, functionName: 'totalLiquidity' }),
+  ])
+  requireThat(active && price > 0n && liquidity > 0n, 'Pool is inactive or has no liquidity.')
+  requireThat(Number.isInteger(t.slippage) && t.slippage >= 0 && t.slippage <= 500, 'Invalid slippage.')
+  let amountOut: bigint,
+    fee: bigint,
+    baseFee = false
+  if (pool.mode === 0) {
+    const arg = { ...target, abi: ammConcentratedPoolV3Abi }
+    const [[output, cost], mode] = await Promise.all([
+      client.readContract({ ...arg, functionName: 'quoteExactIn', args: [tokenIn, t.amount] }),
+      client.readContract({ ...arg, functionName: 'collectFeeMode' }),
+    ])
+    requireThat(mode === 0 || mode === 1, 'Unsupported pool fee mode.')
+    amountOut = output
+    fee = cost
+    baseFee = sell && mode === 0
+  } else {
+    const [output, f] = await client.readContract({
+      ...target,
+      abi: ammCompoundingPoolV3Abi,
+      functionName: 'quoteExactInDetailed',
+      args: [tokenIn, t.amount, zeroAddress],
+    })
+    amountOut = output
+    fee = f.protocol + f.protocol2 + f.creator + f.referral + f.claiming + f.compounding
+  }
+  requireThat(amountOut > 0n, 'Pool cannot fill this order.')
+  // Compare execution before fees with the marginal quote/base price in raw units.
+  const squared = price * price,
+    scale = 1n << 128n
+  const spot = (sell && !baseFee ? t.amount : t.amount - fee) * (sell ? squared : scale)
+  const actual = (sell && !baseFee ? amountOut + fee : amountOut) * (sell ? scale : squared)
+  requireThat(spot > 0n, 'Input does not cover the fee.')
+  const impact = Number(spot > actual ? ((spot - actual) * 10000n + spot - 1n) / spot : 0n)
+  return {
+    impact,
+    q: { amountIn: t.amount, amountOut, fee, amountLeft: 0n },
+    fill: { kind: 'full' as const },
+    minimum: (amountOut * BigInt(10000 - t.slippage)) / 10000n || 1n,
+    fees: undefined,
+    sell,
+    tokenIn,
+    feeUnit: baseFee ? m.symbol : 'WETH',
+    feeDecimals: baseFee ? m.decimals : 18,
+    inUnit: sell ? m.symbol : 'WETH',
+    outUnit: sell ? 'WETH' : m.symbol,
+    inDecimals: sell ? m.decimals : 18,
+    outDecimals: sell ? 18 : m.decimals,
+  }
 }

@@ -3,6 +3,8 @@ import { ChartNoAxesCombined, Coins, GraduationCap, RefreshCw, Search, ShieldChe
 import {
   market,
   marketBalanceKey,
+  preset,
+  PoolVerificationError,
   quote,
   recent,
   type Market,
@@ -40,12 +42,55 @@ function Ticket({
     : undefined
   const spendableBalance = sell ? marketBalance?.value : d.balances?.weth
   const spendableDecimals = sell ? m.decimals : 18
+  const maxBuyScope = [
+    m.curve,
+    m.state.baseToken,
+    m.snap.block,
+    d.wallet?.chain,
+    d.wallet?.account.toLowerCase(),
+    d.balances?.account.toLowerCase(),
+    d.balances?.blockNumber,
+    d.balances?.weth,
+  ].join(':')
+  const [verifiedMaxBuy, setVerifiedMaxBuy] = useState<{ scope: string; amount: bigint }>()
+  const maxBuyAmount = verifiedMaxBuy?.scope === maxBuyScope ? verifiedMaxBuy.amount : undefined
+  useEffect(() => {
+    let active = true
+    const balance = d.balances?.weth
+    setVerifiedMaxBuy(undefined)
+    if (m.state.status !== 1 || !d.ready || !d.wallet || balance === undefined) return
+    if (balance === 0n) {
+      setVerifiedMaxBuy({ scope: maxBuyScope, amount: 0n })
+      return
+    }
+    void quote(m, {
+      curve: m.curve,
+      side: 'buy',
+      amount: balance,
+      slippage: 0,
+      minBlock: m.snap.block,
+    })
+      .then((out) => {
+        if (active)
+          setVerifiedMaxBuy({
+            scope: maxBuyScope,
+            amount: preset(balance, 100, out.q.amountIn),
+          })
+      })
+      .catch(() => {
+        if (active) setVerifiedMaxBuy(undefined)
+      })
+    return () => {
+      active = false
+    }
+  }, [m, maxBuyScope, d.ready, d.wallet?.account, d.balances?.weth])
+  const percentageBalance = sell || m.pool ? spendableBalance : maxBuyAmount
   useEffect(() => {
     if (d.ready && d.wallet)
       void d.refreshBalances({
         token: m.state.baseToken,
         inputAsset: sell ? m.state.baseToken : weth,
-        spender: m.curve,
+        spender: m.pool?.address ?? m.curve,
       })
   }, [m.state.baseToken, m.curve, sell, d.wallet?.account, d.ready, d.refreshBalances])
   useEffect(() => {
@@ -73,14 +118,15 @@ function Ticket({
       loading(true)
       const t = {
         curve: m.curve,
+        pool: m.pool?.address,
         amount: units(amount, sell ? m.decimals : 18),
         side,
         slippage: slip,
         minBlock: m.snap.block,
       }
       const next = await market(m.curve, undefined, m.snap.block)
-      show({ out: await quote(next, t), t, block: next.snap.block })
       update(next)
+      show({ out: await quote(next, t), t: { ...t, minBlock: next.snap.block }, block: next.snap.block })
     } catch (e) {
       warn(message(e))
     } finally {
@@ -92,24 +138,38 @@ function Ticket({
     <div className="stack trade-ticket">
       <div className="trade-header">
         <ChartNoAxesCombined className="trade-header-icon" aria-hidden="true" />
-        <TokenImage
-          className="trade-token-image"
-          metadataURI={m.metadataURI}
-          alt={`${m.name} image`}
-        />
+        <TokenImage className="trade-token-image" metadataURI={m.metadataURI} alt={`${m.name} image`} />
         <div className="trade-header-copy">
           <h2 className="trade-title">
             Trade <span>{m.symbol}</span>
           </h2>
           <span className="trade-token-name" title={m.name}>
-            {m.name}
+            {m.pool
+              ? 'Liquidity Pool'
+              : m.state.status === 2
+                ? 'Ready to Migrate'
+                : m.state.status === 1
+                  ? 'Bonding Curve'
+                  : 'Inactive'}{' '}
+            &middot; {m.name}
           </span>
         </div>
         <button className="link trade-change" onClick={change}>
           Change
         </button>
       </div>
-      {m.state.status !== 1 || !m.entry.enabled ? (
+      {m.state.status === 2 ? (
+        d.ready ? (
+          <button
+            className="primary full"
+            onClick={() => d.review({ kind: 'migrate', curve: m.curve, minBlock: m.snap.block })}
+          >
+            Preview migration
+          </button>
+        ) : (
+          <WalletButton d={d} />
+        )
+      ) : !m.pool && (m.state.status !== 1 || !m.entry.enabled) ? (
         <div className="note">
           {!m.entry.enabled
             ? 'The Registry disabled this Config.'
@@ -150,22 +210,15 @@ function Ticket({
           </label>
           <div className="amount-presets" role="group" aria-label="Set trade amount percentage">
             {[10, 25, 50, 100].map((value) => {
-              const balance = spendableBalance
-              const presetAmount =
-                balance === undefined ? 0n : (balance * BigInt(value)) / 100n
+              const balance = percentageBalance
+              const presetAmount = preset(balance, value)
               return (
                 <button
                   key={value}
                   type="button"
                   aria-label={`Fill ${value}% of available ${sell ? m.symbol : 'WETH'}`}
                   aria-pressed={selectedPercentage === value}
-                  disabled={
-                    busy ||
-                    !d.ready ||
-                    balance === undefined ||
-                    balance <= 0n ||
-                    presetAmount === 0n
-                  }
+                  disabled={busy || !d.ready || balance === undefined || balance <= 0n || presetAmount === 0n}
                   onClick={() => {
                     input(tokenAmount(presetAmount, spendableDecimals))
                     setSelectedPercentage(value)
@@ -178,11 +231,18 @@ function Ticket({
             })}
           </div>
           <div className="split small">
-            <span className="trade-balance-values">
-              WETH · {d.balances ? tokenAmount(d.balances.weth) : '—'} · {m.symbol || 'Token'} ·{' '}
-              {marketBalance?.value === undefined ? '—' : tokenAmount(marketBalance.value, m.decimals)}
-            </span>
-            {(d.balanceUpdating || marketBalance?.updating) ? (
+            <div className="trade-balance-stack">
+              <span className="trade-balance-values">
+                WETH · {d.balances ? tokenAmount(d.balances.weth) : '—'} · {m.symbol || 'Token'} ·{' '}
+                {marketBalance?.value === undefined ? '—' : tokenAmount(marketBalance.value, m.decimals)}
+              </span>
+              {!sell && !m.pool && (
+                <small className="trade-max-buy">
+                  Max buy: {maxBuyAmount === undefined ? '—' : tokenAmount(maxBuyAmount) + ' WETH'}
+                </small>
+              )}
+            </div>
+            {d.balanceUpdating || marketBalance?.updating ? (
               <span className="balance-updating" role="status">
                 Updating…
               </span>
@@ -239,6 +299,21 @@ function Ticket({
                   ],
                   ['Minimum output', tokenAmount(out.minimum, out.outDecimals) + ' ' + out.outUnit],
                   ['Expected fee', tokenAmount(out.q.fee, out.feeDecimals) + ' ' + out.feeUnit],
+                  ...(out.impact === undefined
+                    ? []
+                    : [['Price impact', percentage(out.impact)] as [string, string]]),
+                  ...(!sell && d.balances
+                    ? [
+                        [
+                          'Fillable / wallet left',
+                          tokenAmount(out.q.amountIn) +
+                            ' / ' +
+                            (out.q.amountIn > d.balances.weth
+                              ? 'Insufficient funds'
+                              : tokenAmount(d.balances.weth - out.q.amountIn) + ' WETH'),
+                        ] as [string, string],
+                      ]
+                    : []),
                   ['Quote block', String(result.block)],
                 ]}
               />
@@ -269,7 +344,7 @@ function Ticket({
             </>
           )}
           <button className={(out ? 'minor' : 'primary') + ' full'} disabled={busy} onClick={request}>
-            {busy ? 'Reading curve…' : out ? 'Refresh quote' : 'Get quote'}
+            {busy ? 'Reading market…' : out ? 'Refresh quote' : 'Get quote'}
           </button>
         </>
       )}
@@ -304,7 +379,9 @@ function Status({ m, detail }: { m: Market; detail: boolean }) {
             p.byQuote ? tokenAmount(p.value) + ' WETH' : String(p.value),
           ],
           ['Goal', p.byQuote ? tokenAmount(p.target) + ' WETH' : String(p.target)],
-          ['Current curve fee', percentage(s.currentFeeBps)],
+          m.pool
+            ? ['Pool model', m.pool.mode === 0 ? 'Concentrated' : 'Compounding']
+            : ['Current curve fee', percentage(s.currentFeeBps)],
           ['Config', '#' + String(s.configId)],
           ['Confirmed block', String(m.snap.block)],
         ]}
@@ -336,7 +413,7 @@ export function Markets({ d, graduation, start }: { d: Desk; graduation: boolean
   const [inputError, setInputError] = useState('')
   const settlement = d.settlement
   const swapSettlement =
-    settlement?.action === 'swap' &&
+    (settlement?.action === 'swap' || settlement?.action === 'migrate') &&
     settlement.curve &&
     (eq(lookup, settlement.curve) || (settlement.token && eq(lookup, settlement.token)))
       ? settlement
@@ -412,12 +489,15 @@ export function Markets({ d, graduation, start }: { d: Desk; graduation: boolean
               ? known.blockNumber > transactionBlock
                 ? known.blockNumber
                 : transactionBlock
-              : known?.blockNumber ?? transactionBlock
+              : (known?.blockNumber ?? transactionBlock)
           const r = await market(lookup, undefined, minimumBlock)
-          if (active) found(r)
+          if (active) found((old) => (old?.curve === r.curve && old.snap.block > r.snap.block ? old : r))
         }
       } catch (e) {
-        if (active) warn(message(e))
+        if (active) {
+          warn(message(e))
+          if (e instanceof PoolVerificationError) found(undefined)
+        }
       } finally {
         if (active) wait(false)
       }
@@ -426,6 +506,11 @@ export function Markets({ d, graduation, start }: { d: Desk; graduation: boolean
       active = false
     }
   }, [lookup, reload, recentVersion, d.launches, settlementKey])
+  useEffect(() => {
+    if (!lookup || loading || marketData?.pool) return
+    const timer = window.setTimeout(() => again((n) => n + 1), 15000)
+    return () => window.clearTimeout(timer)
+  }, [lookup, loading, marketData, reload])
   function choose(target: string) {
     try {
       if (target) address(target)
@@ -496,9 +581,7 @@ export function Markets({ d, graduation, start }: { d: Desk; graduation: boolean
                 <RefreshCw className={loading ? 'spin' : ''} />
               </button>
             </div>
-            {!loading && !list.length && !problem && (
-              <p>No recent launches found. Enter a token address.</p>
-            )}
+            {!loading && !list.length && !problem && <p>No recent launches found. Enter a token address.</p>}
             {loading && !lookup && <p role="status">Reading GIWA Sepolia…</p>}
             <div className="marketlist" ref={marketList}>
               {list.slice(marketPage * marketPageSize, (marketPage + 1) * marketPageSize).map((x) => (
@@ -567,7 +650,7 @@ export function Markets({ d, graduation, start }: { d: Desk; graduation: boolean
               (d.ready ? (
                 <button
                   className="primary full"
-                  onClick={() => d.review({ kind: 'migrate', curve: m.curve })}
+                  onClick={() => d.review({ kind: 'migrate', curve: m.curve, minBlock: m.snap.block })}
                 >
                   Preview migration
                 </button>
@@ -577,9 +660,14 @@ export function Markets({ d, graduation, start }: { d: Desk; graduation: boolean
           </div>
         ) : (
           <Ticket
+            key={[m.curve, m.state.status, m.pool?.address, d.wallet?.account, d.wallet?.chain].join(':')}
             m={m}
             d={d}
-            update={(next) => found((existing) => (existing?.curve === next.curve ? next : existing))}
+            update={(next) =>
+              found((existing) =>
+                existing?.curve === next.curve && existing.snap.block <= next.snap.block ? next : existing,
+              )
+            }
             change={() => choose('')}
           />
         )}
@@ -594,7 +682,8 @@ export function Markets({ d, graduation, start }: { d: Desk; graduation: boolean
               </p>
             )}
             <button className="minor full" disabled={loading} onClick={() => choose(m.curve)}>
-              <RefreshCw className={loading ? 'spin' : ''} /> {loading ? 'Updating market…' : 'Refresh market'}
+              <RefreshCw className={loading ? 'spin' : ''} />{' '}
+              {loading ? 'Updating market…' : 'Refresh market'}
             </button>
           </>
         ) : (
@@ -625,7 +714,7 @@ export function Markets({ d, graduation, start }: { d: Desk; graduation: boolean
                   address and fee recipient before trading.
                 </p>
                 <p>
-                  Quotes use the selected curve. Review any required token approval separately before the
+                  Quotes use the verified market. Review any required token approval separately before the
                   trade.
                 </p>
               </>

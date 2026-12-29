@@ -557,7 +557,7 @@ export function useDesk() {
         ? {
             token: submittedPlan.token,
             inputAsset: submittedPlan.asset,
-            spender: submittedPlan.curve,
+            spender: submittedPlan.spender ?? submittedPlan.curve,
           }
         : {}
     void refreshBalances(
@@ -588,7 +588,7 @@ export function useDesk() {
         ? {
             token: submittedPlan.token,
             inputAsset: submittedPlan.asset,
-            spender: submittedPlan.curve,
+            spender: submittedPlan.spender ?? submittedPlan.curve,
           }
         : done.token && done.curve && submittedPlan.action === 'launch'
           ? { token: done.token, inputAsset: done.token, spender: done.curve }
@@ -718,7 +718,7 @@ export function useDesk() {
             ? {
                 token: submittedPlan.token,
                 inputAsset: submittedPlan.asset,
-                spender: submittedPlan.curve,
+                spender: submittedPlan.spender ?? submittedPlan.curve,
               }
             : {}
         void refreshBalances(tradeScope)

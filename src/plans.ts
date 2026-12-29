@@ -1,4 +1,8 @@
 import {
+  ammConcentratedPoolV3Abi,
+  ammCompoundingPoolV3Abi,
+  buildAmmConcentratedV3ExactInput,
+  buildAmmCompoundingV3ExactInput,
   ammoraLaunchPoolV4Abi as curveAbi,
   buildCreateAmmoraV4Launch,
   buildCreateAmmoraV4Config,
@@ -11,6 +15,9 @@ import {
   type AmmoraV4Config,
 } from '@ammora-protocol/sdk'
 import {
+  parseEventLogs,
+  zeroAddress,
+  decodeAbiParameters,
   decodeFunctionResult,
   encodeFunctionData,
   erc20Abi,
@@ -50,11 +57,13 @@ export type Intent =
   | { kind: 'register'; bps: number }
   | { kind: 'launch'; pin: Pin; token: TokenInput }
   | { kind: 'trade'; trade: Trade }
-  | { kind: 'migrate'; curve: Address }
+  | { kind: 'migrate'; curve: Address; minBlock?: bigint }
   | { kind: 'wrap'; amount: bigint }
 export type Row = [string, string]
 type SentAction = 'register' | 'launch' | 'approve' | 'reset' | 'swap' | 'migrate' | 'wrap'
 type Details = {
+  spender?: Address
+  poolMode?: number
   display?: {
     inUnit: string
     outUnit: string
@@ -182,7 +191,7 @@ async function details(account: Address, intent: Intent, s: Snapshot, deadline: 
   const m = await market(
     intent.kind === 'trade' ? intent.trade.curve : intent.curve,
     s,
-    intent.kind === 'trade' ? intent.trade.minBlock : undefined,
+    intent.kind === 'trade' ? intent.trade.minBlock : intent.minBlock,
   )
   const { state, curve, entry } = m
   const identity: Row[] = [
@@ -193,7 +202,7 @@ async function details(account: Address, intent: Intent, s: Snapshot, deadline: 
   ]
   if (intent.kind === 'migrate') {
     requireThat(state.status === 2, 'Only a curve that is ready can be migrated.')
-    const { transaction } = await m.sdk.planMigrateAtBlock(block)
+    const { transaction } = await m.sdk.planMigrateAtBlock(m.snap.block)
     requireThat(eq(transaction.to, curve) && !transaction.value, 'Unexpected migration target or value.')
     const budget =
       state.migrationQuoteThreshold > 0n && state.quoteReserve > state.migrationQuoteThreshold
@@ -203,6 +212,7 @@ async function details(account: Address, intent: Intent, s: Snapshot, deadline: 
     return {
       action: 'migrate',
       curve,
+      token: state.baseToken,
       title: 'Migrate liquidity',
       tx: { to: curve, data: transaction.data, value: 0n },
       rows: [
@@ -223,9 +233,10 @@ async function details(account: Address, intent: Intent, s: Snapshot, deadline: 
     out = await quote(m, t)
   exactFill(out)
   const { q, minimum, tokenIn, fees, inUnit, outUnit, sell } = out
+  const spender = m.pool?.address ?? curve
   const [balance, permitted] = await Promise.all([
     assetBalance(tokenIn, account),
-    allowance(tokenIn, account, curve),
+    allowance(tokenIn, account, spender),
   ])
   const cost = (n: bigint) => tokenAmount(n, out.feeDecimals) + ' ' + out.feeUnit
   const spent = (n: bigint) => tokenAmount(n, out.inDecimals) + ' ' + inUnit
@@ -237,29 +248,38 @@ async function details(account: Address, intent: Intent, s: Snapshot, deadline: 
     ['Minimum received', received(minimum)],
     ['Slippage limit', percentage(t.slippage)],
     ['Trading fee included', cost(q.fee)],
-    ['Owner', cost(fees.partnerFee)],
-    ['Creator', cost(fees.creatorFee)],
-    ['Protocol', cost(fees.protocolFeeNet)],
-    ['Owner fee recipient', state.partnerRecipient],
+    ...(fees
+      ? ([
+          ['Owner', cost(fees.partnerFee)],
+          ['Creator', cost(fees.creatorFee)],
+          ['Protocol', cost(fees.protocolFeeNet)],
+          ['Owner fee recipient', state.partnerRecipient],
+        ] as Row[])
+      : ([
+          ['Pool', spender],
+          ['Model', m.pool?.mode === 0 ? 'Concentrated' : 'Compounding'],
+          ['Price impact', percentage(out.impact)],
+        ] as Row[])),
     ...identity,
     ['Input asset', tokenIn],
     ['Current allowance', spent(permitted)],
     ['Recipient', account],
   ]
-  if (permitted < t.amount) {
+  if (permitted !== t.amount) {
     const reset = permitted > 0n,
       amount = reset ? 0n : t.amount
-    const data = encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [curve, amount] })
+    const data = encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [spender, amount] })
     return {
       action: reset ? 'reset' : 'approve',
       title: reset ? 'Clear old allowance' : 'Approve exact amount',
       curve,
       token: state.baseToken,
       asset: tokenIn,
+      spender,
       tx: { to: tokenIn, data, value: 0n },
       rows: [
         ['This signature', reset ? 'Reset allowance to zero' : 'Set allowance to ' + spent(amount)],
-        ['Spender', curve],
+        ['Spender', spender],
         ['Approval fee', 'Network fee only'],
         [
           'Next',
@@ -271,16 +291,22 @@ async function details(account: Address, intent: Intent, s: Snapshot, deadline: 
       ],
     }
   }
-  const data = encodeFunctionData({
-    abi: curveAbi,
-    functionName: 'swapExactInput',
-    args: [t.amount, minimum, sell, false, account, deadline],
-  })
+  const data = m.pool
+    ? (m.pool.mode === 0
+        ? buildAmmConcentratedV3ExactInput(tokenIn, t.amount, minimum, account, deadline)
+        : buildAmmCompoundingV3ExactInput(tokenIn, t.amount, minimum, account, deadline, zeroAddress)
+      ).data
+    : encodeFunctionData({
+        abi: curveAbi,
+        functionName: 'swapExactInput',
+        args: [t.amount, minimum, sell, false, account, deadline],
+      })
   return {
     action: 'swap',
     curve,
     token: state.baseToken,
     asset: tokenIn,
+    spender,
     minimum,
     display: {
       inUnit,
@@ -290,7 +316,8 @@ async function details(account: Address, intent: Intent, s: Snapshot, deadline: 
       outDecimals: out.outDecimals,
       feeDecimals: out.feeDecimals,
     },
-    tx: { to: curve, data, value: 0n },
+    poolMode: m.pool?.mode,
+    tx: { to: spender, data, value: 0n },
     title: (sell ? 'Sell ' : 'Buy ') + m.symbol,
     rows: [
       ...rows,
@@ -338,11 +365,16 @@ export async function prepare(account: Address, intent: Intent, oldDeadline?: bi
   }
   if (d.action === 'swap' && intent.kind === 'trade') {
     requireThat(simulation, 'Missing swap simulation result.')
-    const result = decodeFunctionResult({ abi: curveAbi, functionName: 'swapExactInput', data: simulation })
-    requireThat(
-      result.amountLeft === 0n && result.amountIn === intent.trade.amount && result.amountOut >= d.minimum!,
-      'Trade simulation differs from the reviewed limits.',
-    )
+    if (d.poolMode !== undefined) {
+      const [amountOut] = decodeAbiParameters([{ type: 'uint256' }], simulation)
+      requireThat(amountOut >= d.minimum!, 'Pool simulation below reviewed minimum.')
+    } else {
+      const result = decodeFunctionResult({ abi: curveAbi, functionName: 'swapExactInput', data: simulation })
+      requireThat(
+        result.amountLeft === 0n && result.amountIn === intent.trade.amount && result.amountOut >= d.minimum!,
+        'Trade simulation differs from the reviewed limits.',
+      )
+    }
   }
   return {
     ...d,
@@ -454,7 +486,10 @@ export function classifyReceiptFailure(
   if (replacementReason === 'cancelled')
     return new ReceiptFailure('cancelled', 'The wallet cancelled this transaction. No launch was confirmed.')
   if (replacementReason)
-    return new ReceiptFailure('replaced', 'The submitted transaction was replaced. Check the replacement in your wallet.')
+    return new ReceiptFailure(
+      'replaced',
+      'The submitted transaction was replaced. Check the replacement in your wallet.',
+    )
   const err = error as { name?: string; shortMessage?: string; message?: string }
   const text = `${err?.name || ''} ${err?.shortMessage || ''} ${err?.message || ''}`
   if (/revert/i.test(text))
@@ -464,9 +499,17 @@ export function classifyReceiptFailure(
     /WaitForTransactionReceiptTimeout|timed out.*wait|receipt.*not found|transaction.*pending/i.test(text)
   )
     return new ReceiptFailure('pending', 'Transaction confirmation is still pending.')
-  if (/fetch failed|failed to fetch|network|socket|HTTP request failed|temporarily unavailable|RPC/i.test(text))
-    return new ReceiptFailure('rpc', 'GIWA RPC is temporarily unavailable. The transaction hash is saved; check it before retrying.')
-  return new ReceiptFailure('rpc', 'Unable to verify the transaction receipt. Its hash is saved; check the explorer before retrying.')
+  if (
+    /fetch failed|failed to fetch|network|socket|HTTP request failed|temporarily unavailable|RPC/i.test(text)
+  )
+    return new ReceiptFailure(
+      'rpc',
+      'GIWA RPC is temporarily unavailable. The transaction hash is saved; check it before retrying.',
+    )
+  return new ReceiptFailure(
+    'rpc',
+    'Unable to verify the transaction receipt. Its hash is saved; check the explorer before retrying.',
+  )
 }
 
 export function parseResult(p: Plan, r: TransactionReceipt): Result {
@@ -520,13 +563,15 @@ export function parseResult(p: Plan, r: TransactionReceipt): Result {
     case 'swap': {
       requireThat(p.intent.kind === 'trade', 'Incorrect receipt type.')
       const t = p.intent.trade,
-        v = parseAmmoraV4SwapReceipt(r, t.curve, {
-          trader: p.account,
-          recipient: p.account,
-          baseForQuote: t.side === 'sell',
-          requestedAmountIn: t.amount,
-          minimumAmountOut: p.minimum,
-        })
+        v = t.pool
+          ? poolReceipt(p, r, t)
+          : parseAmmoraV4SwapReceipt(r, t.curve, {
+              trader: p.account,
+              recipient: p.account,
+              baseForQuote: t.side === 'sell',
+              requestedAmountIn: t.amount,
+              minimumAmountOut: p.minimum,
+            })
       requireThat(v.amountLeft === 0n, 'Unexpected partial fill. Check the receipt.')
       const f = p.display!
       return {
@@ -568,7 +613,10 @@ async function verifiedReceipt(p: Plan, hash: Hex, receipt: TransactionReceipt) 
     client.getBlock({ blockNumber: receipt.blockNumber }),
   ])
   if (!eq(receipt.blockHash, block.hash))
-    throw new ReceiptFailure('pending', 'The receipt block is no longer canonical. Check the transaction again.')
+    throw new ReceiptFailure(
+      'pending',
+      'The receipt block is no longer canonical. Check the transaction again.',
+    )
   requireThat(
     eq(tx.from, p.account) &&
       tx.to &&
@@ -580,12 +628,7 @@ async function verifiedReceipt(p: Plan, hash: Hex, receipt: TransactionReceipt) 
   return block
 }
 
-async function waitForVerifiedReceipt(
-  p: Plan,
-  hash: Hex,
-  confirmations: 1 | 2,
-  deadline: number,
-) {
+async function waitForVerifiedReceipt(p: Plan, hash: Hex, confirmations: 1 | 2, deadline: number) {
   return retryConfirmationRead(async () => {
     let replacementReason: 'repriced' | 'replaced' | 'cancelled' | undefined
     try {
@@ -600,10 +643,12 @@ async function waitForVerifiedReceipt(
       })
       if (replacementReason) throw classifyReceiptFailure(undefined, replacementReason)
       if (!eq(receipt.transactionHash, hash))
-        throw new ReceiptFailure('replaced', 'The submitted transaction was replaced. Check your wallet activity.')
+        throw new ReceiptFailure(
+          'replaced',
+          'The submitted transaction was replaced. Check your wallet activity.',
+        )
       const block = receipt.status === 'success' ? await verifiedReceipt(p, hash, receipt) : undefined
-      if (confirmations === 1 && p.action === 'swap' && receipt.status === 'success')
-        parseResult(p, receipt)
+      if (confirmations === 1 && p.action === 'swap' && receipt.status === 'success') parseResult(p, receipt)
       return { receipt, block }
     } catch (error) {
       if (replacementReason) throw classifyReceiptFailure(undefined, replacementReason)
@@ -612,11 +657,7 @@ async function waitForVerifiedReceipt(
   }, deadline)
 }
 
-export async function reconcile(
-  p: Plan,
-  hash: Hex,
-  onIncluded?: (receipt: TransactionReceipt) => void,
-) {
+export async function reconcile(p: Plan, hash: Hex, onIncluded?: (receipt: TransactionReceipt) => void) {
   const deadline = Date.now() + 120_000
   let included: Awaited<ReturnType<typeof waitForVerifiedReceipt>>
   try {
@@ -665,14 +706,41 @@ export async function reconcile(
   result.createdAt = Number(block.timestamp) * 1000
   if (result.pin && p.action !== 'launch') {
     try {
-      await retryConfirmationRead(
-        () => configAt(result.pin!, confirmed.receipt.blockNumber),
-        deadline,
-      )
+      await retryConfirmationRead(() => configAt(result.pin!, confirmed.receipt.blockNumber), deadline)
     } catch (error) {
       if (error instanceof ReceiptFailure) throw error
       throw classifyReceiptFailure(error)
     }
   }
   return result
+}
+
+function poolReceipt(p: Plan, r: TransactionReceipt, t: Trade) {
+  requireThat(
+    t.pool && eq(t.pool, p.tx.to) && (p.poolMode === 0 || p.poolMode === 1) && r.status === 'success',
+    'Invalid pool receipt.',
+  )
+  const logs = r.logs.filter((log) => eq(log.address, p.tx.to))
+  const events =
+    p.poolMode === 0
+      ? parseEventLogs({ abi: ammConcentratedPoolV3Abi, eventName: 'Swap', logs })
+      : parseEventLogs({ abi: ammCompoundingPoolV3Abi, eventName: 'Swap', logs })
+  const v = events[0]?.args
+  requireThat(
+    events.length === 1 &&
+      v &&
+      eq(v.sender, p.account) &&
+      eq(v.recipient, p.account) &&
+      eq(v.tokenIn, p.asset!) &&
+      v.amountIn === t.amount &&
+      v.amountOut >= p.minimum!,
+    'Pool swap event differs from reviewed trade.',
+  )
+  const fee =
+    v.protocolFee +
+    v.protocolFee2 +
+    v.creatorFee +
+    v.referralFee +
+    ('lpFee' in v ? v.lpFee : v.claimingFee + v.compoundingFee)
+  return { amountLeft: 0n, consumedAmountIn: v.amountIn, amountOut: v.amountOut, fee }
 }
